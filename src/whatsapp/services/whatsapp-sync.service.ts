@@ -152,6 +152,8 @@ function hasChatVisibleContent(normalized: Partial<NormalizedWhatsAppMessage> | 
 		'contact',
 		'poll',
 		'view_once',
+		// a message kind we cannot show yet: kept so the chat shows it as an error card
+		'unsupported',
 	].includes(type);
 }
 
@@ -548,6 +550,7 @@ const CONVERSATION_PREVIEW_MEDIA_TYPES = [
 	'contacts',
 	'poll',
 	'view_once',
+	'unsupported',
 ];
 const VIEW_ONCE_CAPABLE_TYPES = new Set(['image', 'photo', 'video', 'audio', 'ptt', 'voice']);
 
@@ -1037,6 +1040,12 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		}, 120_000);
 		timer.unref?.();
 		this.inboxReconcileTimers.set(accountId, timer);
+	}
+
+	/** The live provider for an account (null when it is not connected in this process). */
+	connectedProvider(accountId: string): any {
+		const provider = this.providers.getProvider(accountId);
+		return provider && provider.getState() === 'connected' ? provider : null;
 	}
 
 	private requireProvider(accountId: string) {

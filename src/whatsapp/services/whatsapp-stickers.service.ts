@@ -34,7 +34,8 @@ const STICKER_UPLOAD_MAX_BYTES = 15 * 1024 * 1024;
 const STICKER_LIBRARY_LIMIT = 2000;
 const STICKER_SYNC_PAGE = 250;
 const STICKER_SYNC_MAX = 2500;
-const STICKER_SYNC_DOWNLOADS = 40;
+// stickers missing on disk that one sync may download from WhatsApp
+const STICKER_SYNC_DOWNLOADS = 150;
 
 function mediaRoot() {
 	return path.resolve(
@@ -163,6 +164,7 @@ export class WhatsAppStickersService {
 
 	async syncFromHistory(user: User, accountId: string) {
 		await this.access.assertAccountPermission(user, accountId, 'canUse');
+		const phone = await this.importPhoneStickers(user, accountId);
 		const attachments = await this.listStickerAttachments(accountId, STICKER_SYNC_MAX);
 		let imported = 0;
 		let repaired = 0;
@@ -220,7 +222,8 @@ export class WhatsAppStickersService {
 		this.libraryPrefixIndex.delete(accountId);
 		const list = await this.list(user, accountId);
 		return {
-			imported,
+			...phone,
+			imported: imported + phone.phoneImported,
 			repaired,
 			skipped,
 			downloaded,
@@ -228,6 +231,54 @@ export class WhatsAppStickersService {
 			processed: attachments.length,
 			...list,
 		};
+	}
+
+	/**
+	 * The stickers favourited on the phone. They are not in any chat, so history alone never
+	 * finds them: WhatsApp syncs them to linked devices (app-state), and the provider keeps them.
+	 * Animated "Lottie" stickers are skipped: they are not images a browser can show.
+	 */
+	private async importPhoneStickers(user: User, accountId: string) {
+		const result = { phoneFound: 0, phoneImported: 0, phoneSkippedLottie: 0, phoneFailed: 0 };
+		const provider = this.sync.connectedProvider(accountId);
+		if (typeof provider?.refreshPhoneStickers !== 'function') return result;
+		let list: Array<{ key: string; mimeType: string; isLottie: boolean }> = [];
+		try {
+			list = await provider.refreshPhoneStickers();
+		} catch {
+			return result;
+		}
+		result.phoneFound = list.length;
+		for (const item of list) {
+			if (item.isLottie) {
+				result.phoneSkippedLottie += 1;
+				continue;
+			}
+			const original: Buffer | null = await provider.downloadPhoneSticker(item.key).catch(() => null);
+			if (!original?.length) {
+				result.phoneFailed += 1;
+				continue;
+			}
+			try {
+				const prepared = await this.minimizeSticker(original, 'sticker.webp', item.mimeType || 'image/webp');
+				try {
+					const saved = await this.savePrepared(user, accountId, {
+						originalBuffer: original,
+						storedBuffer: prepared.buffer,
+						mimeType: prepared.mimeType,
+						fileName: prepared.fileName,
+						source: 'phone',
+						isAnimated: prepared.isAnimated,
+					});
+					if (saved.created) result.phoneImported += 1;
+				} finally {
+					await fs.rm(prepared.tempPath || '', { force: true }).catch(() => undefined);
+				}
+			} catch {
+				result.phoneFailed += 1;
+			}
+		}
+		return result;
 	}
 
 	private stickerHistoryQuery(accountId: string) {
@@ -296,7 +347,7 @@ export class WhatsAppStickersService {
 			storedBuffer: Buffer;
 			mimeType: string;
 			fileName: string;
-			source: 'upload' | 'history';
+			source: 'upload' | 'history' | 'phone';
 			isAnimated: boolean;
 		},
 	) {

@@ -879,7 +879,7 @@ export class WhatsAppSavedSticker extends CoreEntity {
 	storagePath: string;
 
 	@Column({ type: 'varchar', length: 20, default: 'upload' })
-	source: 'upload' | 'history';
+	source: 'upload' | 'history' | 'phone';
 
 	@Column({ name: 'is_animated', type: 'boolean', default: false })
 	isAnimated: boolean;

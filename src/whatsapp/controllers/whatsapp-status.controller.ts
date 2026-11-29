@@ -1,4 +1,5 @@
 import {
+	Delete,
 	Body,
 	Controller,
 	Get,
@@ -113,6 +114,12 @@ export class WhatsAppStatusController {
 			String(body?.waId || '').slice(0, 80),
 			body?.quality === 'full' ? 'full' : 'preview',
 		);
+	}
+
+	/** Remove a person's chat, contact rows and audience entries (audience picker → delete). */
+	@Delete('audience/people/:waId')
+	forgetAudiencePerson(@Req() req: any, @Param('accountId') accountId: string, @Param('waId') waId: string) {
+		return this.statuses.forgetAudiencePerson(req.user, accountId, String(waId || '').slice(0, 80));
 	}
 
 	@Put('audience')

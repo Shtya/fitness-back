@@ -895,6 +895,15 @@ const CONTROL_ONLY_KEYS = new Set([
 	'associatedChildMessage',
 ]);
 
+/** Parts of a message that are content we do not handle (not text, not control/metadata). */
+const TEXT_KEYS = new Set(['conversation', 'extendedTextMessage']);
+export function unsupportedContentKinds(content: any): string[] {
+	if (!content || typeof content !== 'object') return [];
+	return Object.keys(content).filter(
+		(key) => content[key] != null && !CONTROL_ONLY_KEYS.has(key) && !TEXT_KEYS.has(key),
+	);
+}
+
 function isControlOnlyContent(content: any): boolean {
 	if (!content || typeof content !== 'object') return true;
 	const keys = Object.keys(content).filter((key) => content[key] != null);
@@ -1059,6 +1068,13 @@ export class BaileysProvider implements WhatsAppProvider {
 	>();
 	/** LID chat id → phone digits (no @domain). */
 	private readonly lidToPn = new Map<string, string>();
+	/**
+	 * Stickers favourited on the phone. WhatsApp syncs them to linked devices as app-state
+	 * "stickerAction" updates (with the CDN path and key to download each one). Baileys has no
+	 * handler for them and only logs "unprocessable update", so socketLogger() catches them.
+	 */
+	private readonly phoneStickers = new Map<string, any>();
+	private phoneStickersSeenAt = 0;
 	private readonly groupSubjectCache = new Map<string, string | null>();
 	private readonly newsletterNameCache = new Map<string, string | null>();
 	private readonly avatarUrlCache = new Map<string, { url: string | null; at: number }>();
@@ -1921,6 +1937,115 @@ export class BaileysProvider implements WhatsAppProvider {
 	}
 
 	/** Pino-shaped logger for Baileys helpers called directly. */
+	/**
+	 * The socket's logger: Baileys' usual one (pino at info), plus a hook on the "unprocessable
+	 * update" debug line, which is where the phone's favourite stickers end up.
+	 */
+	private socketLoggerInstance: any = null;
+	private socketLogger() {
+		if (this.socketLoggerInstance) return this.socketLoggerInstance;
+		let base: any;
+		try {
+			// eslint-disable-next-line @typescript-eslint/no-var-requires
+			base = require('pino')({ level: process.env.WHATSAPP_BAILEYS_LOG_LEVEL || 'info' }).child({ class: 'baileys' });
+		} catch {
+			return undefined;
+		}
+		const wrap = (target: any): any =>
+			new Proxy(target, {
+				get: (t, prop) => {
+					if (prop === 'debug') {
+						return (obj: any, msg?: string) => {
+							if (msg === 'unprocessable update') this.onUnprocessedSyncAction(obj);
+							return t.debug(obj, msg);
+						};
+					}
+					if (prop === 'child') return (...args: any[]) => wrap(t.child(...args));
+					const value = t[prop];
+					return typeof value === 'function' ? value.bind(t) : value;
+				},
+			});
+		this.socketLoggerInstance = wrap(base);
+		return this.socketLoggerInstance;
+	}
+
+	private onUnprocessedSyncAction(obj: any) {
+		const action = obj?.syncAction?.syncAction?.value?.stickerAction;
+		if (!action) return;
+		const key = String(
+			action.imageHash ? Buffer.from(action.imageHash).toString('base64') : action.directPath || '',
+		);
+		if (!key) return;
+		this.phoneStickersSeenAt = Date.now();
+		if (action.isFavorite === false) {
+			this.phoneStickers.delete(key);
+			return;
+		}
+		if (!action.directPath && !action.url) return;
+		this.phoneStickers.set(key, { ...action, key });
+	}
+
+	/** Stickers favourited on the phone that WhatsApp has told this session about. */
+	phoneStickerList() {
+		return [...this.phoneStickers.values()].map((item) => ({
+			key: item.key,
+			mimeType: item.mimetype || 'image/webp',
+			isLottie: Boolean(item.isLottie),
+			fileLength: Number(item.fileLength) || null,
+		}));
+	}
+
+	/**
+	 * Ask the phone for its favourite stickers again: forget the stored app-state versions so
+	 * WhatsApp sends full snapshots (same trick as pullAddressBook), then wait for them.
+	 */
+	async refreshPhoneStickers(timeoutMs = 20_000) {
+		const socket = this.socket as { resyncAppState?: (names: string[], initial: boolean) => Promise<void> } | null;
+		if (!socket?.resyncAppState || this.state !== 'connected') return this.phoneStickerList();
+		const before = this.phoneStickersSeenAt;
+		for (const collection of ['regular_low', 'regular']) {
+			try {
+				if (this.authKeys?.set) {
+					await this.authKeys.set({ 'app-state-sync-version': { [collection]: null } });
+				}
+				await withTimeout(socket.resyncAppState([collection], false), timeoutMs, `resync ${collection}`);
+			} catch (error) {
+				this.logger.warn(
+					`Phone stickers: resync ${collection} failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			if (this.phoneStickersSeenAt !== before) break;
+		}
+		return this.phoneStickerList();
+	}
+
+	/** Download one phone sticker (decrypted bytes), or null. */
+	async downloadPhoneSticker(key: string): Promise<Buffer | null> {
+		const item = this.phoneStickers.get(key);
+		if (!item) return null;
+		try {
+			const baileys = (await loadBaileysModule()) as any;
+			const node = {
+				url: item.url || (item.directPath ? baileys.getUrlFromDirectPath?.(item.directPath) : undefined),
+				directPath: item.directPath,
+				mediaKey: item.mediaKey,
+				mimetype: item.mimetype,
+				fileLength: item.fileLength,
+			};
+			const stream = await withTimeout(
+				baileys.downloadContentFromMessage(node, 'sticker'),
+				30_000,
+				'phone sticker download',
+			);
+			return await withTimeout(readPlaintextStream(stream as any, 8 * 1024 * 1024), 30_000, 'phone sticker read');
+		} catch (error) {
+			this.logger.warn(
+				`Phone sticker download failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return null;
+		}
+	}
+
 	private baileysLogger() {
 		const noop = () => undefined;
 		const self: any = {
@@ -2979,8 +3104,8 @@ export class BaileysProvider implements WhatsAppProvider {
 
 		const content = viewOnceStub ? {} : unwrapMessageContent(raw.message);
 		if (!viewOnceStub && isControlOnlyContent(content)) return null;
-		const type = viewOnceStub ? 'view_once' : detectType(content);
-		const text = messageText(content) || null;
+		let type = viewOnceStub ? 'view_once' : detectType(content);
+		let text: string | null = messageText(content) || null;
 		const contextInfo = contextInfoOf(content);
 		const quoted = contextInfo?.stanzaId || null;
 		const attachments = [];
@@ -3008,15 +3133,16 @@ export class BaileysProvider implements WhatsAppProvider {
 				.trim() &&
 			!attachments.length
 		) {
-			// Nothing we know how to show. Name what WhatsApp sent, so a new message kind (one
-			// that "never appears") can be recognised from the log instead of vanishing silently.
-			const keys = Object.keys(content || {}).filter((key) => content[key] != null);
-			if (keys.length && !keys.every((key) => key === 'extendedTextMessage' || key === 'conversation')) {
-				this.logger.warn(
-					`[WA] Skipped a message we cannot display id=${id.slice(0, 12)} chat=${remoteJid} kinds=${keys.join(',')}`,
-				);
-			}
-			return null;
+			// Nothing we know how to show. A message kind WhatsApp added that we do not handle yet
+			// is kept as an "unsupported" message naming its parts (shown in the chat as an error
+			// card and in the server log), instead of vanishing. Empty text stays dropped.
+			const kinds = unsupportedContentKinds(content);
+			if (!kinds.length) return null;
+			this.logger.warn(
+				`[WA] Unsupported message kept id=${id} chat=${remoteJid} kinds=${kinds.join(',')}`,
+			);
+			type = 'unsupported';
+			text = kinds.join(',');
 		}
 
 		const fromMe = Boolean(raw?.key?.fromMe);
@@ -3150,6 +3276,8 @@ export class BaileysProvider implements WhatsAppProvider {
 			getMessage: (key: any) => this.getMessageForRetry(key),
 			cachedGroupMetadata: (jid: string) => this.getCachedGroupMetadata(jid),
 			shouldSendDeliveryReceipt: (msg: any) => this.shouldSendDeliveryReceipt(msg),
+			// Baileys' own logger, plus a hook that keeps the phone's favourite stickers
+			...(this.socketLogger() ? { logger: this.socketLogger() } : {}),
 		});
 		this.socket = socket;
 

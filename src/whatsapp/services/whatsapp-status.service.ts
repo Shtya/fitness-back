@@ -1346,6 +1346,80 @@ export class WhatsAppStatusService {
 		return { waId: jid, avatarUrl: avatarUrl || null, connected: true };
 	}
 
+	/**
+	 * Forget a person completely (the audience picker's delete): their 1:1 chat and contact rows
+	 * are removed and they leave the story audience lists. Like "Delete chat", the rows are soft
+	 * deleted: if they message you again, the chat comes back as new. Someone still saved in the
+	 * phone's address book shows up again as "saved" — delete them on the phone too.
+	 */
+	async forgetAudiencePerson(user: User, accountId: string, waId: string) {
+		await this.access.assertWholeAccountAccess(user, accountId, 'canUse');
+		const [jid] = statusAudienceJids([waId]);
+		if (!jid) throw new BadRequestException('Not a phone number');
+		const digits = jid.split('@')[0];
+		const jids = [`${digits}@c.us`, `${digits}@s.whatsapp.net`];
+
+		const contacts = await this.contactRepo
+			.createQueryBuilder('c')
+			.select(['c.id', 'c.waId'])
+			.where('c.account_id = :accountId', { accountId })
+			.andWhere(
+				`(c.wa_id IN (:...jids) OR regexp_replace(coalesce(c.phone_number, ''), '\\D', '', 'g') = :digits)`,
+				{ jids, digits },
+			)
+			.getMany();
+		const contactIds = contacts.map((contact) => contact.id);
+		const chatIds = [...new Set([...jids, ...contacts.map((contact) => contact.waId).filter(Boolean)])];
+
+		const chats = this.conversationRepo
+			.createQueryBuilder('v')
+			.select(['v.id'])
+			.where('v.account_id = :accountId', { accountId })
+			.andWhere("v.provider_chat_id NOT LIKE '%@g.us'");
+		if (contactIds.length) {
+			chats.andWhere('(v.provider_chat_id IN (:...chatIds) OR v.contact_id IN (:...contactIds))', {
+				chatIds,
+				contactIds,
+			});
+		} else {
+			chats.andWhere('v.provider_chat_id IN (:...chatIds)', { chatIds });
+		}
+		const conversationIds = (await chats.getMany()).map((row) => row.id);
+
+		if (conversationIds.length) await this.conversationRepo.softDelete(conversationIds);
+		if (contactIds.length) await this.contactRepo.softDelete(contactIds);
+		for (const conversationId of conversationIds) {
+			this.gateway.emitAccountEvent(accountId, 'conversation_deleted', { conversationId, deleted: true });
+		}
+
+		// out of the story audience lists too
+		const accounts = this.repo.manager.getRepository(WhatsAppAccount);
+		const account = await accounts.findOneByOrFail({ id: accountId });
+		const settings = getWhatsAppStoryAudience(account);
+		const keep = (list: string[]) => list.filter((id) => !jids.includes(id) && id.split('@')[0] !== digits);
+		if (keep(settings.waIds).length !== settings.waIds.length || keep(settings.extraWaIds).length !== settings.extraWaIds.length) {
+			const nextWaIds = keep(settings.waIds);
+			account.providerCapabilities = mergeWhatsAppStoryAudience(account, {
+				// "only" with nobody left would refuse to publish; fall back to all contacts
+				mode: settings.mode === 'only' && !nextWaIds.length ? 'contacts' : settings.mode,
+				waIds: nextWaIds,
+				extraWaIds: keep(settings.extraWaIds),
+			}) as any;
+			await accounts.update(accountId, { providerCapabilities: account.providerCapabilities });
+			this.access.invalidateAccount(accountId);
+		}
+
+		await this.audit.write({
+			actorUserId: user.id,
+			accountId,
+			action: 'whatsapp.contact.forgotten',
+			targetType: 'WhatsAppContact',
+			targetId: jid,
+			metadata: { contacts: contactIds.length, conversations: conversationIds.length },
+		});
+		return { waId: jid, removedContacts: contactIds.length, removedConversations: conversationIds.length };
+	}
+
 	async updateAudience(
 		user: User,
 		accountId: string,
