@@ -208,6 +208,7 @@ export function attachFullMediaUrls(
 	for (const key of [
 		'imageMessage',
 		'videoMessage',
+		'ptvMessage',
 		'audioMessage',
 		'documentMessage',
 		'stickerMessage',
@@ -249,6 +250,7 @@ export function mediaDownloadTimeoutForBytes(
 const LINKED_DEVICE_MEDIA_NODES = [
 	['imageMessage', 'image'],
 	['videoMessage', 'video'],
+	['ptvMessage', 'video'],
 	['audioMessage', 'audio'],
 	['documentMessage', 'document'],
 	['stickerMessage', 'sticker'],
@@ -765,6 +767,12 @@ function unwrapMessageContent(message: any): any {
 		message.viewOnceMessageV2Extension?.message ||
 		message.documentWithCaptionMessage?.message ||
 		message.editedMessage?.message ||
+		// newer wrappers: animated (Lottie) stickers from the sticker store, @mentions of a group,
+		// messages addressed to a bot, and a child of an album / grouped message
+		message.lottieStickerMessage?.message ||
+		message.groupMentionedMessage?.message ||
+		message.botInvokeMessage?.message ||
+		message.associatedChildMessage?.message ||
 		message
 	);
 }
@@ -786,6 +794,7 @@ function contextInfoOf(content: any) {
 		content.extendedTextMessage?.contextInfo ||
 		content.imageMessage?.contextInfo ||
 		content.videoMessage?.contextInfo ||
+		content.ptvMessage?.contextInfo ||
 		content.audioMessage?.contextInfo ||
 		content.documentMessage?.contextInfo ||
 		content.stickerMessage?.contextInfo ||
@@ -862,7 +871,7 @@ function messageText(message: any): string {
 function detectType(message: any): string {
 	if (!message) return 'text';
 	if (message.imageMessage) return 'image';
-	if (message.videoMessage) return 'video';
+	if (message.videoMessage || message.ptvMessage) return 'video';
 	if (message.audioMessage) return message.audioMessage.ptt ? 'ptt' : 'audio';
 	if (message.documentMessage) return 'document';
 	if (message.stickerMessage) return 'sticker';
@@ -2979,6 +2988,7 @@ export class BaileysProvider implements WhatsAppProvider {
 			const media =
 				content.imageMessage ||
 				content.videoMessage ||
+				content.ptvMessage ||
 				content.audioMessage ||
 				content.documentMessage ||
 				content.stickerMessage;
@@ -2998,6 +3008,14 @@ export class BaileysProvider implements WhatsAppProvider {
 				.trim() &&
 			!attachments.length
 		) {
+			// Nothing we know how to show. Name what WhatsApp sent, so a new message kind (one
+			// that "never appears") can be recognised from the log instead of vanishing silently.
+			const keys = Object.keys(content || {}).filter((key) => content[key] != null);
+			if (keys.length && !keys.every((key) => key === 'extendedTextMessage' || key === 'conversation')) {
+				this.logger.warn(
+					`[WA] Skipped a message we cannot display id=${id.slice(0, 12)} chat=${remoteJid} kinds=${keys.join(',')}`,
+				);
+			}
 			return null;
 		}
 
@@ -4258,6 +4276,21 @@ export class BaileysProvider implements WhatsAppProvider {
 		);
 	}
 
+	/** The phone number behind a WhatsApp id (a …@lid id resolves through the LID map), digits only. */
+	phoneForWaId(waId: string): string | null {
+		const id = jidOf(waId) || String(waId || '').trim();
+		if (!id) return null;
+		const known = this.lidToPn.get(id) || this.contacts.get(id)?.phoneNumber || null;
+		if (known) return String(known).replace(/\D/g, '') || null;
+		if (id.endsWith('@s.whatsapp.net') || id.endsWith('@c.us')) return id.split('@')[0].split(':')[0].replace(/\D/g, '') || null;
+		return null;
+	}
+
+	/** Name for a WhatsApp id: saved on the phone first, then the profile name. */
+	nameForWaId(waId: string): string | null {
+		return this.savedContactName(waId) || this.contactDisplayName(waId) || null;
+	}
+
 	async getGroupParticipants(groupId: string) {
 		await this.waitUntilConnected();
 		const jid = toBaileysJid(groupId);
@@ -4271,6 +4304,16 @@ export class BaileysProvider implements WhatsAppProvider {
 			return participants.map((participant: any) => {
 				const rawId = String(participant?.id || participant?.jid || '');
 				const id = jidOf(rawId) || rawId;
+				// LID groups name members by a hidden id (…@lid); WhatsApp sends the real number
+				// alongside it (phoneNumber / jid / pn, depending on the version). Keep it.
+				if (id.endsWith('@lid')) {
+					const pn = [participant?.phoneNumber, participant?.pn, participant?.jid].find(
+						(value: any) => /@(s\.whatsapp\.net|c\.us)$/i.test(String(value || '')),
+					);
+					if (pn) this.rememberLidMapping(id, pn);
+				} else if (participant?.lid) {
+					this.rememberLidMapping(participant.lid, id);
+				}
 				const phoneDigits =
 					this.lidToPn.get(id) ||
 					this.contacts.get(id)?.phoneNumber ||

@@ -8743,7 +8743,72 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		}
 		const conversation = await conversationQuery.getOne();
 		if (!canSeeAll && !conversation) throw new NotFoundException('WhatsApp group not found');
-		return { ...group, conversationId: conversation?.id || null };
+		const participants = await this.describeGroupParticipants(accountId, group.participants || []);
+		return { ...group, participants, conversationId: conversation?.id || null };
+	}
+
+	/**
+	 * Members as people: newer groups list them by a hidden WhatsApp id (…@lid), not a phone
+	 * number, and the stored rows keep only that id. Resolve each one's number (the provider's
+	 * LID map, or a contact saved under the id), then their name and photo from the contacts.
+	 * `phoneNumber` is digits only, or null when WhatsApp has not told us the number.
+	 */
+	private async describeGroupParticipants(accountId: string, participants: WhatsAppGroupParticipant[]) {
+		if (!participants.length) return participants;
+		const provider: any = this.providers.getProvider(accountId);
+		const ids = [...new Set(participants.map((p) => p.waId).filter(Boolean))];
+		const savedUnderId = ids.length
+			? await this.contactRepo.find({ where: { accountId, waId: In(ids) } })
+			: [];
+		const contactById = new Map(savedUnderId.map((c) => [c.waId, c]));
+		const phoneById = new Map<string, string | null>();
+		for (const id of ids) {
+			const fromProvider =
+				typeof provider?.phoneForWaId === 'function' ? provider.phoneForWaId(id) : null;
+			const fromContact = String(contactById.get(id)?.phoneNumber || '').replace(/\D/g, '');
+			phoneById.set(id, phoneFromWaId(id) || fromProvider || fromContact || null);
+		}
+		const digits = [...new Set([...phoneById.values()].filter((d): d is string => Boolean(d)))];
+		const savedUnderPhone = digits.length
+			? await this.contactRepo
+					.createQueryBuilder('c')
+					.where('c.account_id = :accountId', { accountId })
+					.andWhere(`regexp_replace(coalesce(c.phone_number, ''), '\\D', '', 'g') IN (:...digits)`, {
+						digits,
+					})
+					.getMany()
+			: [];
+		const contactByPhone = new Map<string, WhatsAppContact>();
+		for (const contact of savedUnderPhone) {
+			const key = String(contact.phoneNumber || '').replace(/\D/g, '');
+			// prefer the contact that has a real name
+			if (key && (!contactByPhone.has(key) || contact.name)) contactByPhone.set(key, contact);
+		}
+		const goodName = (contact?: WhatsAppContact | null) => {
+			if (!contact) return null;
+			const label = preferWhatsAppContactName(contact.name, null, contact.waId, contact.phoneNumber);
+			return label && !isWeakWhatsAppContactName(label, contact.waId, contact.phoneNumber) ? label : null;
+		};
+		return participants.map((participant) => {
+			const phone = phoneById.get(participant.waId) || null;
+			const byPhone = phone ? contactByPhone.get(phone) : undefined;
+			const byId = contactById.get(participant.waId);
+			const providerName =
+				typeof provider?.nameForWaId === 'function' ? provider.nameForWaId(participant.waId) : null;
+			const displayName =
+				participant.displayName ||
+				goodName(byPhone) ||
+				goodName(byId) ||
+				(providerName && !isWeakWhatsAppContactName(providerName, participant.waId, phone)
+					? providerName
+					: null);
+			return {
+				...participant,
+				displayName,
+				phoneNumber: phone,
+				avatarUrl: byPhone?.avatarUrl || byId?.avatarUrl || null,
+			};
+		});
 	}
 
 	async tryDownloadAttachmentQuiet(user: User, attachmentId: string) {

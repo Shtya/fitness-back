@@ -5,6 +5,7 @@ import {
 	Get,
 	Param,
 	Post,
+	Query,
 	Req,
 	Res,
 	UploadedFile,
@@ -29,8 +30,18 @@ export class WhatsAppStickersController {
 	constructor(private readonly stickers: WhatsAppStickersService) {}
 
 	@Get()
-	list(@Req() req: any, @Param('accountId') accountId: string) {
-		return this.stickers.list(req.user, accountId);
+	list(@Req() req: any, @Param('accountId') accountId: string, @Query('check') check?: string) {
+		return this.stickers.list(req.user, accountId, check === '1' || check === 'true');
+	}
+
+	/** Save the sticker from a message into the library. */
+	@Post('from-attachment/:attachmentId')
+	fromAttachment(
+		@Req() req: any,
+		@Param('accountId') accountId: string,
+		@Param('attachmentId') attachmentId: string,
+	) {
+		return this.stickers.addFromAttachment(req.user, accountId, attachmentId);
 	}
 
 	@Post('sync')

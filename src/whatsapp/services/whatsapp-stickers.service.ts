@@ -68,19 +68,69 @@ export class WhatsAppStickersService {
 	private libraryPrefixIndex = new Map<string, Promise<Map<string, string>>>();
 	private healQueue: Promise<void> = Promise.resolve();
 
-	async list(user: User, accountId: string) {
+	/**
+	 * The library, newest first. `checkFiles` also stats every file (slow with a big library);
+	 * the panel does not need it: a missing file heals itself when its content is requested.
+	 */
+	async list(user: User, accountId: string, checkFiles = false) {
 		await this.access.assertAccountPermission(user, accountId, 'canUse');
 		const rows = await this.stickerRepo.find({
 			where: { accountId },
 			order: { created_at: 'DESC' },
 			take: STICKER_LIBRARY_LIMIT,
 		});
+		if (!checkFiles) return { items: rows.map((row) => this.toDto(row)) };
 		const items = [];
 		for (const row of rows) {
 			const available = Boolean(await this.resolveExistingPath(row.storagePath, row));
 			items.push({ ...this.toDto(row), available });
 		}
 		return { items };
+	}
+
+	/** Save the sticker from one message into the library ("Add to my stickers"). */
+	async addFromAttachment(user: User, accountId: string, attachmentId: string) {
+		await this.access.assertAccountPermission(user, accountId, 'canUse');
+		const attachment = await this.attachmentRepo
+			.createQueryBuilder('attachment')
+			.innerJoin('attachment.message', 'message')
+			.where('attachment.id = :attachmentId', { attachmentId })
+			.andWhere('message.accountId = :accountId', { accountId })
+			.getOne();
+		if (!attachment) throw new NotFoundException('Sticker not found');
+		const kind = String(attachment.type || '').toLowerCase();
+		const mime = String(attachment.mimeType || '').toLowerCase();
+		if (kind !== 'sticker' && kind !== 'image' && !mime.startsWith('image/')) {
+			throw new BadRequestException('Only stickers and images can be added to stickers');
+		}
+		let absolutePath = await this.resolveExistingPath(attachment.storagePath);
+		if (!absolutePath) {
+			const pulled = await this.sync.tryDownloadAttachmentQuiet(user, attachment.id);
+			if (pulled?.ok && pulled.path) absolutePath = await this.resolveExistingPath(pulled.path);
+		}
+		if (!absolutePath) {
+			throw new BadRequestException('The sticker has not downloaded yet. Open it once, then try again.');
+		}
+		const original = await fs.readFile(absolutePath);
+		if (!original.length) throw new BadRequestException('Sticker file is empty');
+		const prepared = await this.minimizeSticker(
+			original,
+			attachment.fileName || 'sticker.webp',
+			attachment.mimeType || 'image/webp',
+			absolutePath,
+		);
+		try {
+			return await this.savePrepared(user, accountId, {
+				originalBuffer: original,
+				storedBuffer: prepared.buffer,
+				mimeType: prepared.mimeType,
+				fileName: prepared.fileName,
+				source: 'history',
+				isAnimated: prepared.isAnimated,
+			});
+		} finally {
+			await fs.rm(prepared.tempPath || '', { force: true }).catch(() => undefined);
+		}
 	}
 
 	async addUpload(user: User, accountId: string, file: StickerUpload) {
