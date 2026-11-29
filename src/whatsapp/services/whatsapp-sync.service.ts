@@ -154,6 +154,8 @@ function hasChatVisibleContent(normalized: Partial<NormalizedWhatsAppMessage> | 
 		'view_once',
 		// a message kind we cannot show yet: kept so the chat shows it as an error card
 		'unsupported',
+		// WhatsApp's own notice (history shared…), shown as a centred note
+		'notice',
 	].includes(type);
 }
 
@@ -551,6 +553,7 @@ const CONVERSATION_PREVIEW_MEDIA_TYPES = [
 	'poll',
 	'view_once',
 	'unsupported',
+	'notice',
 ];
 const VIEW_ONCE_CAPABLE_TYPES = new Set(['image', 'photo', 'video', 'audio', 'ptt', 'voice']);
 

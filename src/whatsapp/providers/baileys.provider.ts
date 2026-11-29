@@ -758,8 +758,61 @@ function newsletterPictureUrl(meta: any): string | null {
 	return null;
 }
 
+/**
+ * A business "template" message (title, body, footer, buttons, maybe a picture/video/file
+ * header) as a plain message we already show: the header becomes the attachment and the
+ * words its caption, otherwise a text message. Button labels are listed under the text.
+ */
+/** Words for a WhatsApp notice message, in the app's English (the chat translates the known ones). */
+export function noticeText(content: any): string {
+	const meta = content?.messageHistoryNotice?.messageHistoryMetadata;
+	if (content?.messageHistoryNotice) {
+		const count = Number(meta?.messageCount) || 0;
+		return count ? `history_shared:${count}` : 'history_shared';
+	}
+	return '';
+}
+
+export function flattenTemplateMessage(template: any): any {
+	const t = template?.hydratedTemplate || template?.hydratedFourRowTemplate || template?.fourRowTemplate || null;
+	if (!t) return null;
+	const textOf = (value: any) =>
+		typeof value === 'string' ? value : String(value?.text || value?.namespace || '').trim();
+	const buttons = (t.hydratedButtons || t.buttons || [])
+		.map((button: any) =>
+			String(
+				button?.quickReplyButton?.displayText ||
+					button?.urlButton?.displayText ||
+					button?.callButton?.displayText ||
+					button?.quickReplyButton?.displayText?.text ||
+					'',
+			).trim(),
+		)
+		.filter(Boolean);
+	const words = [
+		String(t.hydratedTitleText || '').trim(),
+		String(t.hydratedContentText || textOf(t.content) || '').trim(),
+		String(t.hydratedFooterText || textOf(t.footer) || '').trim(),
+		buttons.length ? buttons.map((label: string) => `▸ ${label}`).join('\n') : '',
+	]
+		.filter(Boolean)
+		.join('\n\n');
+	const contextInfo = template?.contextInfo || undefined;
+	if (t.imageMessage) return { imageMessage: { ...t.imageMessage, caption: words || t.imageMessage.caption, contextInfo } };
+	if (t.videoMessage) return { videoMessage: { ...t.videoMessage, caption: words || t.videoMessage.caption, contextInfo } };
+	if (t.documentMessage) {
+		return { documentMessage: { ...t.documentMessage, caption: words || t.documentMessage.caption, contextInfo } };
+	}
+	if (t.locationMessage) return { locationMessage: { ...t.locationMessage, comment: words, contextInfo } };
+	return words ? { extendedTextMessage: { text: words, contextInfo } } : null;
+}
+
 function unwrapMessageContent(message: any): any {
 	if (!message || typeof message !== 'object') return message;
+	if (message.templateMessage) {
+		const flat = flattenTemplateMessage(message.templateMessage);
+		if (flat) return flat;
+	}
 	return (
 		message.ephemeralMessage?.message ||
 		message.viewOnceMessage?.message ||
@@ -879,6 +932,8 @@ function detectType(message: any): string {
 	if (message.liveLocationMessage) return 'live_location';
 	if (message.locationMessage) return 'location';
 	if (message.pollCreationMessage || message.pollCreationMessageV3) return 'poll';
+	// WhatsApp's own notice in a chat (e.g. "message history was shared"), shown as a centred note
+	if (message.messageHistoryNotice) return 'notice';
 	return 'text';
 }
 
@@ -3105,7 +3160,7 @@ export class BaileysProvider implements WhatsAppProvider {
 		const content = viewOnceStub ? {} : unwrapMessageContent(raw.message);
 		if (!viewOnceStub && isControlOnlyContent(content)) return null;
 		let type = viewOnceStub ? 'view_once' : detectType(content);
-		let text: string | null = messageText(content) || null;
+		let text: string | null = messageText(content) || (type === 'notice' ? noticeText(content) : null) || null;
 		const contextInfo = contextInfoOf(content);
 		const quoted = contextInfo?.stanzaId || null;
 		const attachments = [];
