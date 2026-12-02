@@ -128,6 +128,20 @@ export function shouldSyncFullHistory() {
 }
 
 /**
+ * Requests the server makes on its own that wake WhatsApp on the phone (re-sending a story it
+ * could not decrypt, the latest messages of a chat it holds nothing for). Each one makes the phone
+ * sync and show "Finished syncing with WhatsApp on Google Chrome (Ubuntu)", over and over. Off
+ * unless WHATSAPP_AUTO_PHONE_SYNC=1; requests the user starts (load older messages, Sync now,
+ * opening a story) are not affected.
+ */
+export function autoPhoneSyncEnabled() {
+	const value = String(process.env.WHATSAPP_AUTO_PHONE_SYNC ?? '')
+		.trim()
+		.toLowerCase();
+	return ['1', 'true', 'yes', 'on'].includes(value);
+}
+
+/**
  * The device name sent to WhatsApp. WhatsApp only sends the full archive to a desktop app
  * (Baileys marks the link as macOS/Windows desktop only for "<Mac OS|Windows>, Desktop" with full
  * history on); as "Chrome" it is treated as WhatsApp Web. A device that is already linked keeps
@@ -2165,6 +2179,7 @@ export class BaileysProvider implements WhatsAppProvider {
 	private queueStoryRecovery(raw: any) {
 		const id = String(raw?.key?.id || '').trim();
 		if (!id || raw?.key?.fromMe) return;
+		if (!autoPhoneSyncEnabled()) return; // no "Finished syncing…" on the phone for every story
 		const published = Number(raw?.messageTimestamp) || 0;
 		if (published && Date.now() / 1000 - published > 24 * 60 * 60) return; // expired story
 		if (this.storyRecoveryQueue.has(id) || this.storyRecoveryQueue.size >= 200) return;
@@ -2831,6 +2846,7 @@ export class BaileysProvider implements WhatsAppProvider {
 	 * the chat's newest messages. Whether the phone answers is up to it; the outcome is logged.
 	 */
 	private async requestHistoryForEmptyChat(chatId: string, count: number): Promise<boolean> {
+		if (!autoPhoneSyncEnabled()) return false; // see autoPhoneSyncEnabled
 		const sock = this.socket;
 		if (!sock || this.state !== 'connected' || typeof sock.fetchMessageHistory !== 'function') return false;
 		const primary = String(this.historyAnchorForChat(chatId)?.key?.remoteJid || toBaileysJid(chatId) || chatId);

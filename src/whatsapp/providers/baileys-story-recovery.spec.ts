@@ -22,6 +22,26 @@ function undecryptable(id: string) {
 }
 
 describe('stories that cannot be decrypted', () => {
+	// Asking the phone is opt-in (each request shows "Finished syncing…" on the phone).
+	beforeEach(() => {
+		process.env.WHATSAPP_AUTO_PHONE_SYNC = '1';
+	});
+	afterEach(() => {
+		delete process.env.WHATSAPP_AUTO_PHONE_SYNC;
+	});
+
+	it('does not ask the phone when automatic phone sync is off (the default)', async () => {
+		delete process.env.WHATSAPP_AUTO_PHONE_SYNC;
+		const p = provider();
+		p.socket = { requestPlaceholderResend: jest.fn() };
+		expect(p.rememberStatus(undecryptable('OFF1'))).toBe(false);
+		await new Promise((r) => setTimeout(r, 50));
+		expect(p.socket.requestPlaceholderResend).not.toHaveBeenCalled();
+		expect(p.storyRecoveryQueue.size).toBe(0);
+		const diag = await p.getStoryDiagnostics();
+		expect(diag.senders[0]).toEqual(expect.objectContaining({ failed: 1, recovered: 0 }));
+	});
+
 	it('records the failure per sender and asks our own phone for the story', async () => {
 		const p = provider();
 		const requests: any[] = [];

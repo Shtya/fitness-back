@@ -34,6 +34,22 @@ describe('full history at link time', () => {
 describe('opening a chat we hold no message of', () => {
 	// The request waits for the phone in real time (~1s here); the full parallel run is slow.
 	jest.setTimeout(30_000);
+	// Asking the phone is opt-in (each request shows "Finished syncing…" on the phone).
+	beforeEach(() => {
+		process.env.WHATSAPP_AUTO_PHONE_SYNC = '1';
+	});
+	afterEach(() => {
+		delete process.env.WHATSAPP_AUTO_PHONE_SYNC;
+	});
+
+	it('does not ask the phone when automatic phone sync is off (the default)', async () => {
+		delete process.env.WHATSAPP_AUTO_PHONE_SYNC;
+		const fetch = jest.fn(async () => undefined);
+		const p = provider(fetch);
+		await p.getMessages('201033334444@c.us', { limit: 30 });
+		await Promise.all([...p.emptyChatRequests.values()]);
+		expect(fetch).not.toHaveBeenCalled();
+	});
 	function provider(fetchMessageHistory: jest.Mock) {
 		const p = new BaileysProvider('account-empty-chat') as any;
 		p.logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
