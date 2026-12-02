@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Not, Repository } from 'typeorm';
 import { SmartDocument, SmartSharedDocument } from 'entities/smart-document.entity';
@@ -22,13 +22,44 @@ function toDto(row: SmartDocument): DocDto {
 	};
 }
 
+/**
+ * Production runs with synchronize off and migrations/20261127_smart_documents.sql may never have
+ * been applied: create the table at boot (idempotent, additive) so saving to the account works.
+ */
+const SCHEMA = [
+	`CREATE TABLE IF NOT EXISTS smart_documents (
+		id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+		owner_user_id uuid NOT NULL,
+		client_id varchar(80) NOT NULL,
+		title varchar(200) NOT NULL DEFAULT 'Untitled',
+		title_locked boolean NOT NULL DEFAULT false,
+		content text NOT NULL DEFAULT '',
+		client_updated_at timestamptz NOT NULL,
+		created_at timestamptz NOT NULL DEFAULT now(),
+		updated_at timestamptz NOT NULL DEFAULT now(),
+		deleted_at timestamptz
+	)`,
+	'CREATE UNIQUE INDEX IF NOT EXISTS smart_documents_owner_client_uq ON smart_documents (owner_user_id, client_id)',
+	'CREATE INDEX IF NOT EXISTS smart_documents_owner_updated_idx ON smart_documents (owner_user_id, client_updated_at DESC)',
+];
+
 /** The signed-in user's own documents (Documents editor). Every query is scoped to the owner. */
 @Injectable()
-export class SmartDocumentStoreService {
+export class SmartDocumentStoreService implements OnModuleInit {
+	private readonly logger = new Logger(SmartDocumentStoreService.name);
+
 	constructor(
 		@InjectRepository(SmartDocument) private readonly docs: Repository<SmartDocument>,
 		@InjectRepository(SmartSharedDocument) private readonly shares: Repository<SmartSharedDocument>,
 	) {}
+
+	async onModuleInit() {
+		try {
+			for (const sql of SCHEMA) await this.docs.query(sql);
+		} catch (error: any) {
+			this.logger.warn(`smart_documents table not ensured: ${error?.message || error}`);
+		}
+	}
 
 	async list(ownerUserId: string): Promise<DocDto[]> {
 		const rows = await this.docs.find({

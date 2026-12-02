@@ -19,12 +19,13 @@ const FEED = {
 };
 
 describe('Egyptian market gold prices (Daleelak feed)', () => {
-	it('uses the median dealer price per karat, and the buy-back price apart', () => {
+	it('uses the market price (middle of the median dealer sell and buy-back), with both kept apart', () => {
 		const local = localGramPrices(FEED)!;
-		expect(local.perGram[21]).toBe(5806.71);
-		expect(local.perGram[24]).toBe(6646.27);
-		expect(local.perGram[18]).toBe(4962.75);
-		expect(local.perGram[22]).toBe(6083.22); // 21K by purity: not quoted in Egypt
+		expect(local.perGram[21]).toBe(5781.54);
+		expect(local.perGram[24]).toBe(6613.55);
+		expect(local.perGram[18]).toBe(4947.75);
+		expect(local.perGram[22]).toBe(6056.85); // 21K by purity: not quoted in Egypt
+		expect(local.sellPerGram[21]).toBe(5806.71);
 		expect(local.buyBackPerGram[21]).toBe(5756.36);
 		expect(local.updatedAt).toBe('2026-11-18T16:00:00.000Z');
 		expect(local.usdToEgp).toBe(53.89);

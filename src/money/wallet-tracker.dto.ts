@@ -48,6 +48,11 @@ export class CreateTrackerItemDto {
 	@IsBoolean()
 	recurring?: boolean;
 
+	/** Which pocket the money lands in: cash (default), mobile wallet or bank. */
+	@IsOptional()
+	@IsIn(['cash', 'wallet', 'bank'])
+	pocket?: 'cash' | 'wallet' | 'bank';
+
 	@IsOptional()
 	@IsString()
 	@MaxLength(500)
@@ -243,6 +248,11 @@ export class UpdateTrackerItemDto {
 	@IsOptional()
 	@IsBoolean()
 	recurring?: boolean;
+
+	/** Which pocket the money lands in: cash (default), mobile wallet or bank. */
+	@IsOptional()
+	@IsIn(['cash', 'wallet', 'bank'])
+	pocket?: 'cash' | 'wallet' | 'bank';
 
 	@IsOptional()
 	@IsString()

@@ -52,6 +52,11 @@ const POCKET_SCHEMA_STATEMENTS = [
 ];
 /** Same for the pocket an expense is paid from (skipped quietly until wallet_expenses exists). */
 const EXPENSE_POCKET_STATEMENT = `ALTER TABLE wallet_expenses ADD COLUMN IF NOT EXISTS pocket varchar(10) NOT NULL DEFAULT 'cash'`;
+/** And the pocket money comes into (received and expected money). */
+const INCOME_POCKET_STATEMENTS = [
+	`ALTER TABLE income_entries ADD COLUMN IF NOT EXISTS pocket varchar(10) NOT NULL DEFAULT 'cash'`,
+	`ALTER TABLE expected_entries ADD COLUMN IF NOT EXISTS pocket varchar(10) NOT NULL DEFAULT 'cash'`,
+];
 type SpendPocket = 'cash' | 'wallet' | 'bank';
 const spendPocket = (value: unknown): SpendPocket => (value === 'bank' || value === 'wallet' ? value : 'cash');
 const UNDEFINED_TABLE = '42P01';
@@ -78,6 +83,11 @@ export class WalletTrackerService {
 			for (const statement of POCKET_SCHEMA_STATEMENTS) await this.dataSource.query(statement);
 		} catch (error) {
 			this.logger.error(`Wallet pocket columns could not be added: ${(error as Error)?.message || error}`);
+		}
+		try {
+			for (const statement of INCOME_POCKET_STATEMENTS) await this.dataSource.query(statement);
+		} catch (error) {
+			this.logger.error(`Income pocket columns could not be added: ${(error as Error)?.message || error}`);
 		}
 		try {
 			await this.dataSource.query(EXPENSE_POCKET_STATEMENT);
@@ -545,6 +555,7 @@ export class WalletTrackerService {
 		const amount = centsToDecimal(toCents(dto.amount));
 		const notes = dto.notes?.trim() || null;
 		const recurring = dto.recurring === true;
+		const pocket = spendPocket(dto.pocket);
 		await this.dataSource.transaction(async (m) => {
 			if (!dto.received) {
 				await m.save(
@@ -556,6 +567,7 @@ export class WalletTrackerService {
 						expectedDate: date,
 						recurring,
 						notes,
+						pocket,
 					}),
 				);
 				return;
@@ -576,9 +588,10 @@ export class WalletTrackerService {
 					recurring,
 					recurrenceType: recurring ? RecurrenceType.MONTHLY : null,
 					isActive: true,
+					pocket,
 				}),
 			);
-			await this.moveBalance(m, wallet, toCents(settled.egpAmount));
+			await this.moveBalance(m, wallet, toCents(settled.egpAmount), pocket);
 		});
 		return this.getTracker(userId);
 	}
@@ -595,12 +608,15 @@ export class WalletTrackerService {
 				if (date) row.expectedDate = date;
 				if (dto.recurring !== undefined) row.recurring = Boolean(dto.recurring);
 				if (dto.notes !== undefined) row.notes = dto.notes.trim() || null;
+				if (dto.pocket !== undefined) row.pocket = spendPocket(dto.pocket);
 				await m.save(row);
 				return;
 			}
 			const wallet = await this.ensureWallet(m, userId);
 			const row = await this.lockReceived(m, userId, id);
 			const before = toCents(row.amount);
+			const beforePocket = spendPocket(row.pocket);
+			if (dto.pocket !== undefined) row.pocket = spendPocket(dto.pocket);
 			if (dto.name !== undefined) row.source = this.cleanName(dto.name);
 			if (date) row.date = date;
 			if (dto.recurring !== undefined) {
@@ -625,7 +641,13 @@ export class WalletTrackerService {
 				}
 			}
 			await m.save(row);
-			await this.moveBalance(m, wallet, toCents(row.amount) - before);
+			const afterPocket = spendPocket(row.pocket);
+			if (afterPocket === beforePocket) await this.moveBalance(m, wallet, toCents(row.amount) - before, afterPocket);
+			else {
+				// moved to another pocket: out of the old one, into the new one
+				await this.moveBalance(m, wallet, -before, beforePocket);
+				await this.moveBalance(m, wallet, toCents(row.amount), afterPocket);
+			}
 		});
 		return this.getTracker(userId);
 	}
@@ -653,10 +675,11 @@ export class WalletTrackerService {
 						recurring,
 						recurrenceType: recurring ? RecurrenceType.MONTHLY : null,
 						isActive: true,
+						pocket: spendPocket(row.pocket),
 					}),
 				);
 				await m.softRemove(row);
-				await this.moveBalance(m, wallet, toCents(settled.egpAmount));
+				await this.moveBalance(m, wallet, toCents(settled.egpAmount), spendPocket(row.pocket));
 				return;
 			}
 			const row = await this.lockReceived(m, userId, id);
@@ -671,10 +694,11 @@ export class WalletTrackerService {
 					expectedDate: row.date,
 					recurring: row.recurring === true,
 					notes: row.notes ?? null,
+					pocket: spendPocket(row.pocket),
 				}),
 			);
 			await m.softRemove(row);
-			await this.moveBalance(m, wallet, -toCents(row.amount));
+			await this.moveBalance(m, wallet, -toCents(row.amount), spendPocket(row.pocket));
 		});
 		return this.getTracker(userId);
 	}
@@ -689,7 +713,7 @@ export class WalletTrackerService {
 			const wallet = revertBalance ? await this.ensureWallet(m, userId) : null;
 			const row = await this.lockReceived(m, userId, id);
 			await m.softRemove(row);
-			if (wallet) await this.moveBalance(m, wallet, -toCents(row.amount));
+			if (wallet) await this.moveBalance(m, wallet, -toCents(row.amount), spendPocket(row.pocket));
 		});
 		return this.getTracker(userId);
 	}
@@ -710,6 +734,7 @@ export class WalletTrackerService {
 			date: String(row.expectedDate).slice(0, 10),
 			notes: row.notes ?? null,
 			recurring: row.recurring === true,
+			pocket: spendPocket(row.pocket),
 		};
 	}
 
@@ -730,6 +755,7 @@ export class WalletTrackerService {
 			date: String(row.date).slice(0, 10),
 			notes: row.notes ?? null,
 			recurring: row.recurring === true,
+			pocket: spendPocket(row.pocket),
 		};
 	}
 

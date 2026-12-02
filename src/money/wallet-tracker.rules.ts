@@ -18,6 +18,8 @@ export type TrackerItem = {
 	notes: string | null;
 	/** When true, this amount is expected again next month (salary, etc.). */
 	recurring: boolean;
+	/** Which pocket the money lands in (cash / mobile wallet / bank). */
+	pocket?: 'cash' | 'wallet' | 'bank';
 };
 
 export type TrackerExpenseLike = {

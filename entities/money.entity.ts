@@ -167,6 +167,10 @@ export class IncomeEntry extends CoreEntity {
 	@Column({ type: 'boolean', default: false })
 	recurring!: boolean;
 
+	/** Which pocket the money lands in (wallet tab): cash on hand, mobile wallet or bank. */
+	@Column({ type: 'varchar', length: 10, name: 'pocket', default: 'cash' })
+	pocket!: 'cash' | 'wallet' | 'bank';
+
 	@Column({
 		type: 'enum',
 		enum: RecurrenceType,
@@ -437,6 +441,10 @@ export class ExpectedEntry extends CoreEntity {
 	/** Repeats every month for next-month cash forecast (salary, etc.). */
 	@Column({ type: 'boolean', default: false })
 	recurring!: boolean;
+
+	/** Which pocket the money lands in (wallet tab): cash on hand, mobile wallet or bank. */
+	@Column({ type: 'varchar', length: 10, name: 'pocket', default: 'cash' })
+	pocket!: 'cash' | 'wallet' | 'bank';
 
 	@Column({ type: 'text', nullable: true })
 	notes?: string | null;

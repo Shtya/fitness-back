@@ -39,6 +39,7 @@ export class GoldPriceService {
 			const usdToEgp = local.usdToEgp || this.quote?.usdToEgp || 0;
 			this.quote = {
 				perGram: local.perGram,
+				sellPerGram: local.sellPerGram,
 				buyBackPerGram: local.buyBackPerGram,
 				usdPerOunce:
 					local.globalPerGram24 && usdToEgp ? Math.round((local.globalPerGram24 / usdToEgp) * TROY_OUNCE_GRAMS * 100) / 100 : 0,
