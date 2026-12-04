@@ -1,5 +1,6 @@
 import {
 	BadRequestException,
+	Body,
 	Controller,
 	Delete,
 	Get,
@@ -42,6 +43,12 @@ export class WhatsAppStickersController {
 		@Param('attachmentId') attachmentId: string,
 	) {
 		return this.stickers.addFromAttachment(req.user, accountId, attachmentId);
+	}
+
+	/** Send saved stickers to "Message yourself" so they can be favourited on the phone. */
+	@Post('send-to-phone')
+	sendToPhone(@Req() req: any, @Param('accountId') accountId: string, @Body() body: any) {
+		return this.stickers.sendToPhone(req.user, accountId, Array.isArray(body?.ids) ? body.ids : undefined);
 	}
 
 	@Post('sync')

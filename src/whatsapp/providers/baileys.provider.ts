@@ -1144,6 +1144,8 @@ export class BaileysProvider implements WhatsAppProvider {
 	 */
 	private readonly phoneStickers = new Map<string, any>();
 	private phoneStickersSeenAt = 0;
+	/** What the last phone-sticker refresh saw (returned to the Sync button, which shows why when 0). */
+	private phoneStickerDiag: { collections: Array<{ name: string; ok: boolean; error?: string }>; stickerUpdates: number; otherUpdates: number } = { collections: [], stickerUpdates: 0, otherUpdates: 0 };
 	private readonly groupSubjectCache = new Map<string, string | null>();
 	private readonly newsletterNameCache = new Map<string, string | null>();
 	private readonly avatarUrlCache = new Map<string, { url: string | null; at: number }>();
@@ -2040,7 +2042,11 @@ export class BaileysProvider implements WhatsAppProvider {
 
 	private onUnprocessedSyncAction(obj: any) {
 		const action = obj?.syncAction?.syncAction?.value?.stickerAction;
-		if (!action) return;
+		if (!action) {
+			this.phoneStickerDiag.otherUpdates += 1;
+			return;
+		}
+		this.phoneStickerDiag.stickerUpdates += 1;
 		const key = String(
 			action.imageHash ? Buffer.from(action.imageHash).toString('base64') : action.directPath || '',
 		);
@@ -2072,13 +2078,17 @@ export class BaileysProvider implements WhatsAppProvider {
 		const socket = this.socket as { resyncAppState?: (names: string[], initial: boolean) => Promise<void> } | null;
 		if (!socket?.resyncAppState || this.state !== 'connected') return this.phoneStickerList();
 		const before = this.phoneStickersSeenAt;
-		for (const collection of ['regular_low', 'regular']) {
+		this.phoneStickerDiag = { collections: [], stickerUpdates: 0, otherUpdates: 0 };
+		// favourite stickers can sit in any of the non-critical collections
+		for (const collection of ['regular_low', 'regular', 'regular_high']) {
 			try {
 				if (this.authKeys?.set) {
 					await this.authKeys.set({ 'app-state-sync-version': { [collection]: null } });
 				}
 				await withTimeout(socket.resyncAppState([collection], false), timeoutMs, `resync ${collection}`);
+				this.phoneStickerDiag.collections.push({ name: collection, ok: true });
 			} catch (error) {
+				this.phoneStickerDiag.collections.push({ name: collection, ok: false, error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160) });
 				this.logger.warn(
 					`Phone stickers: resync ${collection} failed: ${error instanceof Error ? error.message : String(error)}`,
 				);
@@ -2086,6 +2096,16 @@ export class BaileysProvider implements WhatsAppProvider {
 			if (this.phoneStickersSeenAt !== before) break;
 		}
 		return this.phoneStickerList();
+	}
+
+	/** What the last refreshPhoneStickers saw: collections read (or why not), sticker vs other updates. */
+	getPhoneStickerDiag() {
+		return { ...this.phoneStickerDiag, collections: [...this.phoneStickerDiag.collections], connected: this.state === 'connected' };
+	}
+
+	/** This account's own chat ("Message yourself"), or '' when not connected. */
+	ownChatJid(): string {
+		return this.ownUserJid();
 	}
 
 	/** Download one phone sticker (decrypted bytes), or null. */

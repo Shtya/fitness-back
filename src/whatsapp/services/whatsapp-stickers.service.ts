@@ -248,6 +248,7 @@ export class WhatsAppStickersService {
 		} catch {
 			return result;
 		}
+		if (typeof provider.getPhoneStickerDiag === 'function') (result as any).phoneDiag = provider.getPhoneStickerDiag();
 		result.phoneFound = list.length;
 		for (const item of list) {
 			if (item.isLottie) {
@@ -308,6 +309,43 @@ export class WhatsAppStickersService {
 			seen.add(item.id);
 			return true;
 		});
+	}
+
+	/**
+	 * WhatsApp has no way for a linked device to add a favourite sticker on the phone. So the saved
+	 * stickers are sent to the account's own chat ("Message yourself"): open it on the phone, tap a
+	 * sticker, "Add to favourites". Only the given ids, or every sticker not already from the phone.
+	 */
+	async sendToPhone(user: User, accountId: string, ids?: string[]) {
+		await this.access.assertAccountPermission(user, accountId, 'canUse');
+		const provider = this.sync.connectedProvider(accountId);
+		if (typeof provider?.sendMedia !== 'function' || typeof provider?.ownChatJid !== 'function') {
+			throw new BadRequestException('WhatsApp is not connected right now');
+		}
+		const self = provider.ownChatJid();
+		if (!self) throw new BadRequestException('WhatsApp is not connected right now');
+		const wanted = Array.isArray(ids) ? ids.map((id) => String(id)).filter(Boolean).slice(0, 60) : null;
+		const rows = await this.stickerRepo.find({ where: { accountId }, order: { created_at: 'DESC' }, take: STICKER_LIBRARY_LIMIT });
+		const chosen = rows.filter((row) => (wanted ? wanted.includes(row.id) : row.source !== 'phone')).slice(0, 60);
+		let sent = 0;
+		let failed = 0;
+		for (const row of chosen) {
+			let absolutePath = await this.resolveExistingPath(row.storagePath, row);
+			if (!absolutePath) absolutePath = await this.healLibraryFile(row);
+			if (!absolutePath) {
+				failed += 1;
+				continue;
+			}
+			try {
+				await provider.sendMedia(self, absolutePath, { isSticker: true, mimeType: row.mimeType || 'image/webp', fileName: row.fileName || 'sticker.webp' });
+				sent += 1;
+				// a short gap: a burst of media to one chat is what WhatsApp rate-limits
+				await new Promise((resolve) => setTimeout(resolve, 700));
+			} catch {
+				failed += 1;
+			}
+		}
+		return { sent, failed, total: chosen.length };
 	}
 
 	async remove(user: User, accountId: string, stickerId: string) {
