@@ -55,6 +55,7 @@ export function cleanHabit(raw: unknown): Record<string, any> | null {
 			.filter(p => day(p.from))
 			.slice(-50)
 			.map(p => ({ from: day(p.from), to: day(p.to) })),
+		remind: cleanRemind(h.remind),
 		snoozedFrom: day(h.snoozedFrom),
 		snoozedUntil: day(h.snoozedUntil),
 		pinned: Boolean(h.pinned),
@@ -94,3 +95,32 @@ export function mergeById(current: unknown, incoming: unknown, clean: (x: unknow
 }
 
 export const cleanDay = day;
+
+export const REMIND_GAPS = [10, 15, 30, 60, 120, 180];
+const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** Before the habit: start this many hours early (0 = off)… */
+export const BEFORE_HOURS = [0, 1, 2, 3, 4, 6, 8, 12];
+/** …and repeat every this many minutes until its time (0 = just once). */
+export const BEFORE_EVERY = [0, 30, 60, 120, 180, 240, 360];
+
+export type HabitRemind = { time: string; times: number; gap: number; before: { hours: number; every: number } };
+
+export function cleanBefore(raw: unknown): HabitRemind['before'] {
+	const b = obj(raw);
+	const hours = BEFORE_HOURS.includes(Math.round(num(b.hours))) ? Math.round(num(b.hours)) : 0;
+	const every = BEFORE_EVERY.includes(Math.round(num(b.every))) ? Math.round(num(b.every)) : 0;
+	return { hours, every: hours && every < hours * 60 ? every : 0 };
+}
+
+/**
+ * A habit's reminder: the time of day (HH:MM, '' = none), how many times, and minutes between
+ * them (after the time, until checked), plus optional heads-ups before the time.
+ */
+export function cleanRemind(raw: unknown): HabitRemind {
+	const r = obj(raw);
+	const time = typeof r.time === 'string' && TIME.test(r.time) ? r.time : '';
+	const times = Math.max(1, Math.min(5, Math.round(num(r.times)) || 1));
+	const gap = REMIND_GAPS.includes(Math.round(num(r.gap))) ? Math.round(num(r.gap)) : 30;
+	return { time, times, gap, before: cleanBefore(r.before) };
+}
