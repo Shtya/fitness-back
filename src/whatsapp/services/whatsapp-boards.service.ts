@@ -11,6 +11,7 @@ import {
 	WhatsAppBoardCard,
 	WhatsAppBoardCardLink,
 	WhatsAppBoardColumn,
+	WhatsAppConversation,
 	WhatsAppMessage,
 } from '../entities/whatsapp.entity';
 import {
@@ -23,6 +24,7 @@ import {
 	UpdateBoardCardDto,
 	UpdateBoardColumnDto,
 } from '../dto/whatsapp-board.dto';
+import { WhatsAppGateway } from '../gateways/whatsapp.gateway';
 import { WhatsAppAccessService } from './whatsapp-access.service';
 
 const DEFAULT_COLUMNS = [
@@ -45,8 +47,56 @@ export class WhatsAppBoardsService {
 		private readonly linkRepo: Repository<WhatsAppBoardCardLink>,
 		@InjectRepository(WhatsAppMessage)
 		private readonly messageRepo: Repository<WhatsAppMessage>,
+		@InjectRepository(WhatsAppConversation)
+		private readonly conversationRepo: Repository<WhatsAppConversation>,
 		private readonly access: WhatsAppAccessService,
+		private readonly gateway: WhatsAppGateway,
 	) {}
+
+	/**
+	 * The board is shared by the account's owner and the people working on its chats: tell
+	 * everyone who has it open to reload. Carries no card content, since not everyone may see
+	 * every card (see `visibleCards`).
+	 */
+	private changed(user: User, accountId: string) {
+		this.gateway.emitAccountEvent(accountId, 'board_changed', { byUserId: user.id });
+	}
+
+	/**
+	 * Staff limited to their assigned chats see every task except those made from a chat they
+	 * cannot open (its title and text are that chat's messages). What they created or were
+	 * given stays visible to them.
+	 */
+	private async visibleCards(
+		user: User,
+		accountId: string,
+		cards: WhatsAppBoardCard[],
+		links: WhatsAppBoardCardLink[],
+	) {
+		if (!cards.length) return cards;
+		const access = await this.access.getAccountAccess(user, accountId);
+		if (this.access.canSeeAllConversations(user, access)) return cards;
+		const chatsOf = new Map(
+			cards.map((card) => [card.id, new Set(card.conversationId ? [card.conversationId] : [])]),
+		);
+		for (const link of links) {
+			if (link.conversationId) chatsOf.get(link.cardId)?.add(link.conversationId);
+		}
+		const ids = [...new Set([...chatsOf.values()].flatMap((set) => [...set]))];
+		const mine = ids.length
+			? await this.conversationRepo.find({
+					where: { id: In(ids), accountId, assignedUserId: user.id },
+					select: { id: true },
+				})
+			: [];
+		const open = new Set(mine.map((item) => item.id));
+		return cards.filter(
+			(card) =>
+				card.createdByUserId === user.id ||
+				card.assignedUserId === user.id ||
+				[...chatsOf.get(card.id)!].every((id) => open.has(id)),
+		);
+	}
 
 	async getDefaultBoard(user: User, accountId: string) {
 		await this.access.assertAccountPermission(user, accountId, 'canView');
@@ -91,6 +141,7 @@ export class WhatsAppBoardsService {
 				orderIndex: (Number(maxOrder?.max) || 0) + 1,
 			}),
 		);
+		this.changed(user, accountId);
 		return this.toColumnDto(column, []);
 	}
 
@@ -106,7 +157,8 @@ export class WhatsAppBoardsService {
 		if (body.color !== undefined) column.color = body.color || null;
 		if (body.orderIndex != null) column.orderIndex = body.orderIndex;
 		await this.columnRepo.save(column);
-		const cards = await this.cardsForColumn(column.id);
+		const cards = await this.cardsForColumn(user, accountId, column.id);
+		this.changed(user, accountId);
 		return this.toColumnDto(column, cards);
 	}
 
@@ -126,6 +178,7 @@ export class WhatsAppBoardsService {
 		}
 		await this.cardRepo.softDelete({ columnId: column.id });
 		await this.columnRepo.softRemove(column);
+		this.changed(user, accountId);
 		return { deleted: true, columnId };
 	}
 
@@ -139,6 +192,7 @@ export class WhatsAppBoardsService {
 			column.orderIndex = index;
 			await this.columnRepo.save(column);
 		}
+		this.changed(user, accountId);
 		return this.loadBoardPayload(board.id, user, accountId);
 	}
 
@@ -166,6 +220,7 @@ export class WhatsAppBoardsService {
 				attachments: [],
 			}),
 		);
+		this.changed(user, accountId);
 		return this.toCardDto(card, []);
 	}
 
@@ -233,6 +288,7 @@ export class WhatsAppBoardsService {
 				}),
 			),
 		);
+		this.changed(user, accountId);
 		return this.toCardDto(card, links);
 	}
 
@@ -243,7 +299,7 @@ export class WhatsAppBoardsService {
 		body: UpdateBoardCardDto,
 	) {
 		const board = await this.requireDefaultBoard(user, accountId, 'canUse');
-		const card = await this.requireCard(board.id, cardId);
+		const card = await this.requireCard(user, accountId, board.id, cardId);
 		if (card.deleted_at) {
 			throw new NotFoundException('Card not found');
 		}
@@ -280,7 +336,7 @@ export class WhatsAppBoardsService {
 		if (body.labels) card.labels = body.labels;
 		if (body.checklist) card.checklist = body.checklist;
 		if (body.comments) {
-			card.comments = Array.isArray(body.comments) ? body.comments.slice(0, 200) : [];
+			card.comments = this.mergeComments(user, card.comments, body.comments);
 		}
 		if (body.attachments) {
 			card.attachments = Array.isArray(body.attachments) ? body.attachments.slice(0, 50) : [];
@@ -288,12 +344,13 @@ export class WhatsAppBoardsService {
 		if (body.coverImageUrl !== undefined) card.coverImageUrl = body.coverImageUrl;
 		await this.cardRepo.save(card);
 		const links = await this.linkRepo.find({ where: { cardId: card.id } });
+		this.changed(user, accountId);
 		return this.toCardDto(card, links);
 	}
 
 	async moveCard(user: User, accountId: string, cardId: string, body: MoveBoardCardDto) {
 		const board = await this.requireDefaultBoard(user, accountId, 'canUse');
-		const card = await this.requireCard(board.id, cardId);
+		const card = await this.requireCard(user, accountId, board.id, cardId);
 		await this.requireColumn(board.id, body.columnId);
 		card.columnId = body.columnId;
 		if (body.orderIndex != null) {
@@ -303,26 +360,45 @@ export class WhatsAppBoardsService {
 		}
 		await this.cardRepo.save(card);
 		const links = await this.linkRepo.find({ where: { cardId: card.id } });
+		this.changed(user, accountId);
 		return this.toCardDto(card, links);
 	}
 
 	async reorderCards(user: User, accountId: string, body: ReorderBoardCardsDto) {
 		const board = await this.requireDefaultBoard(user, accountId, 'canUse');
 		await this.requireColumn(board.id, body.columnId);
-		for (let index = 0; index < body.cardIds.length; index += 1) {
+		// Cards the sender does not have on screen (hidden from them, or added meanwhile) keep
+		// their place; the ones sent take the places they had between them, in the new order.
+		const rows = await this.cardRepo.find({
+			where: { boardId: board.id, columnId: body.columnId },
+			order: { orderIndex: 'ASC' },
+		});
+		const links = rows.length
+			? await this.linkRepo.find({ where: { cardId: In(rows.map((item) => item.id)) } })
+			: [];
+		const allowed = new Set(
+			(await this.visibleCards(user, accountId, rows, links)).map((item) => item.id),
+		);
+		const sent = [...new Set(body.cardIds)].filter((id) => allowed.has(id));
+		const sentIds = new Set(sent);
+		const queue = [...sent];
+		const next = rows.map((item) => (sentIds.has(item.id) ? queue.shift()! : item.id));
+		for (let index = 0; index < next.length; index += 1) {
 			await this.cardRepo.update(
-				{ id: body.cardIds[index], boardId: board.id, columnId: body.columnId },
+				{ id: next[index], boardId: board.id, columnId: body.columnId },
 				{ orderIndex: index },
 			);
 		}
+		this.changed(user, accountId);
 		return this.loadBoardPayload(board.id, user, accountId);
 	}
 
 	async deleteCard(user: User, accountId: string, cardId: string) {
 		const board = await this.requireDefaultBoard(user, accountId, 'canUse');
-		const card = await this.requireCard(board.id, cardId);
+		const card = await this.requireCard(user, accountId, board.id, cardId);
 		await this.linkRepo.softDelete({ cardId: card.id });
 		await this.cardRepo.softDelete({ id: card.id, boardId: board.id });
+		this.changed(user, accountId);
 		return { deleted: true, cardId };
 	}
 
@@ -334,13 +410,14 @@ export class WhatsAppBoardsService {
 			where: { boardId: board.id },
 			order: { orderIndex: 'ASC' },
 		});
-		const cards = await this.cardRepo.find({
+		const allCards = await this.cardRepo.find({
 			where: { boardId: board.id },
 			order: { orderIndex: 'ASC' },
 		});
-		const links = cards.length
-			? await this.linkRepo.find({ where: { cardId: In(cards.map((item) => item.id)) } })
+		const links = allCards.length
+			? await this.linkRepo.find({ where: { cardId: In(allCards.map((item) => item.id)) } })
 			: [];
+		const cards = await this.visibleCards(user, accountId, allCards, links);
 		const linksByCard = new Map<string, WhatsAppBoardCardLink[]>();
 		for (const link of links) {
 			const bucket = linksByCard.get(link.cardId) || [];
@@ -394,19 +471,40 @@ export class WhatsAppBoardsService {
 		return column;
 	}
 
-	private async requireCard(boardId: string, cardId: string) {
+	private async requireCard(user: User, accountId: string, boardId: string, cardId: string) {
 		const card = await this.cardRepo.findOne({ where: { id: cardId, boardId } });
 		if (!card) throw new NotFoundException('Card not found');
+		const links = await this.linkRepo.find({ where: { cardId: card.id } });
+		const [visible] = await this.visibleCards(user, accountId, [card], links);
+		if (!visible) throw new NotFoundException('Card not found');
 		return card;
 	}
 
-	private async cardsForColumn(columnId: string) {
-		const cards = await this.cardRepo.find({
+	/**
+	 * The client sends the whole list back. Two people can write at the same moment, so a
+	 * comment by someone else that the sender had not received yet is kept, not erased.
+	 */
+	private mergeComments(
+		user: User,
+		current: Array<Record<string, unknown>> | null,
+		incoming: Array<Record<string, unknown>>,
+	) {
+		const sent = new Map((incoming || []).map((item) => [String(item?.id), item]));
+		const kept = (current || [])
+			.filter((item) => sent.has(String(item?.id)) || String(item?.authorId) !== user.id)
+			.map((item) => sent.get(String(item?.id)) || item);
+		const known = new Set(kept.map((item) => String(item?.id)));
+		return [...kept, ...(incoming || []).filter((item) => !known.has(String(item?.id)))].slice(-200);
+	}
+
+	private async cardsForColumn(user: User, accountId: string, columnId: string) {
+		const allCards = await this.cardRepo.find({
 			where: { columnId },
 			order: { orderIndex: 'ASC' },
 		});
-		if (!cards.length) return [];
-		const links = await this.linkRepo.find({ where: { cardId: In(cards.map((c) => c.id)) } });
+		if (!allCards.length) return [];
+		const links = await this.linkRepo.find({ where: { cardId: In(allCards.map((c) => c.id)) } });
+		const cards = await this.visibleCards(user, accountId, allCards, links);
 		const linksByCard = new Map<string, WhatsAppBoardCardLink[]>();
 		for (const link of links) {
 			const bucket = linksByCard.get(link.cardId) || [];
