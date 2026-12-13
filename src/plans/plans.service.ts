@@ -435,11 +435,13 @@ export class PlanService implements OnModuleInit {
 		if (planIds.length) {
 			const raw = await this.userRepo
 				.createQueryBuilder('u')
-				.select('u."activeExercisePlanId"', 'planId')
+				// People on their own version of a plan still count for the plan it came from.
+				.leftJoin('exercise_plans', 'cp', 'cp.id = u."activeExercisePlanId" AND cp."ownerUserId" = u.id')
+				.select('COALESCE(cp."sourcePlanId", u."activeExercisePlanId")', 'planId')
 				.addSelect('COUNT(*)', 'cnt')
 				.where('u."adminId" = :adminId', { adminId: actor.id })
-				.andWhere('u."activeExercisePlanId" IN (:...planIds)', { planIds })
-				.groupBy('u."activeExercisePlanId"')
+				.andWhere('COALESCE(cp."sourcePlanId", u."activeExercisePlanId") IN (:...planIds)', { planIds })
+				.groupBy('COALESCE(cp."sourcePlanId", u."activeExercisePlanId")')
 				.getRawMany<{ planId: string; cnt: string }>();
 
 			for (const r of raw) {
@@ -695,6 +697,7 @@ export class PlanService implements OnModuleInit {
 		const startOk = !dto.startDate || new Date(dto.startDate) <= now;
 		const endOk = !dto.endDate || new Date(dto.endDate) >= now;
 		const shouldPointUserNow = dto.isActive !== false && startOk && endOk;
+		const keepOwnVersion = new Set<string>();
 
 		await this.dataSource.transaction(async manager => {
 			const users = await manager.find(User, { where: { id: In(uniqueIds) } });
@@ -704,7 +707,15 @@ export class PlanService implements OnModuleInit {
 				throw new NotFoundException(`Athlete(s) not found: ${missing.join(', ')}`);
 			}
 
+			// People already on their own version of this plan keep it; "Back to original" resets them.
+			const activeIds = users.map(u => u.activeExercisePlanId).filter(Boolean) as string[];
+			const ownVersions = activeIds.length
+				? await manager.find(ExercisePlan, { where: { id: In(activeIds), sourcePlanId: planId }, select: ['id', 'ownerUserId'] })
+				: [];
+			for (const v of ownVersions) if (v.ownerUserId) keepOwnVersion.add(v.ownerUserId);
+
 			for (const u of users) {
+				if (keepOwnVersion.has(u.id)) continue;
 				await manager.update(User, { id: u.id }, { activeExercisePlanId: shouldPointUserNow ? planId : null });
 
 				// Invalidate active plan cache for each user
@@ -713,7 +724,8 @@ export class PlanService implements OnModuleInit {
 		});
 
 		// Their own edited copies of the previous plan are replaced by the coach's new plan.
-		const staleCopies = await this.planRepo.find({ where: { ownerUserId: In(uniqueIds) }, select: ['id'] });
+		const replacedIds = uniqueIds.filter(id => !keepOwnVersion.has(id));
+		const staleCopies = replacedIds.length ? await this.planRepo.find({ where: { ownerUserId: In(replacedIds) }, select: ['id'] }) : [];
 		for (const copy of staleCopies) {
 			if (copy.id !== planId) await this.dataSource.transaction(manager => this.deletePlanDeep(manager, copy.id));
 		}
@@ -737,9 +749,12 @@ export class PlanService implements OnModuleInit {
 				'u.subscriptionEnd AS "subscriptionEnd"',
 				'u.subscriptionStart AS "subscriptionStart"',
 			])
-			.where('u."activeExercisePlanId" = :planId', { planId })
+			.addSelect('cp.id', 'ownPlanId')
+			.leftJoin('exercise_plans', 'cp', 'cp.id = u."activeExercisePlanId" AND cp."ownerUserId" = u.id')
+			.where('(u."activeExercisePlanId" = :planId OR cp."sourcePlanId" = :planId)', { planId })
 			.orderBy('u.created_at', 'DESC')
 			.getRawMany<{
+				ownPlanId: string | null;
 				id: string;
 				name: string;
 				email: string;
@@ -760,6 +775,8 @@ export class PlanService implements OnModuleInit {
 				subscriptionEnd: r.subscriptionEnd,
 				subscriptionStart: r.subscriptionStart,
 				subscriptionActive,
+				// true when this person has their own version (edited by them or for them)
+				hasOwnVersion: Boolean(r.ownPlanId),
 			};
 		});
 	}
@@ -871,6 +888,92 @@ export class PlanService implements OnModuleInit {
 		});
 		await this.redisService.del(`active_plan:${userId}`);
 		return this.getMyPlan(userId);
+	}
+
+	/* ---------- Coach: one person's own version of a shared plan ---------- */
+
+	/** Super admin: anyone. Admin: their gym's people. Coach: their own clients. */
+	private assertCanManagePerson(person: User, actor: { id: string; role: UserRole }, isArabic: boolean) {
+		if (actor.role === UserRole.SUPER_ADMIN) return;
+		if (actor.role === UserRole.ADMIN && (person.adminId === actor.id || person.coachId === actor.id)) return;
+		if (actor.role === UserRole.COACH && person.coachId === actor.id) return;
+		throw new ForbiddenException(isArabic ? 'مش مسموحلك تعدّل خطة الشخص ده' : 'You cannot edit this person\'s plan');
+	}
+
+	/** The person's plan as it stands for planId: their own version if they have one, else the shared plan. */
+	private async personPlanFor(planId: string, userId: string, actor: { id: string; role: UserRole }, lang: any) {
+		const isArabic = String(lang).toLowerCase().startsWith('ar');
+		const person = await this.userRepo.findOne({ where: { id: userId } });
+		if (!person) throw new NotFoundException(isArabic ? 'المستخدم غير موجود' : 'User not found');
+		this.assertCanManagePerson(person, actor, isArabic);
+		const current = person.activeExercisePlanId ? await this.planRepo.findOne({ where: { id: person.activeExercisePlanId } }) : null;
+		const isOwnVersion = Boolean(current && current.ownerUserId === person.id && current.sourcePlanId === planId);
+		if (!current || (current.id !== planId && !isOwnVersion)) {
+			throw new BadRequestException(isArabic ? 'الخطة دي مش متعيّنة للشخص ده' : 'This plan is not assigned to this person');
+		}
+		return { person, current, isOwnVersion, isArabic };
+	}
+
+	private async personPlanResponse(planId: string, personId: string, actor: { id: string; role: UserRole }, lang: any) {
+		const { person, current, isOwnVersion } = await this.personPlanFor(planId, personId, actor, lang);
+		const full = await this.planRepo.findOne({ where: { id: current.id }, relations: ['days', 'days.items', 'days.items.exercise'] });
+		return {
+			person: { id: person.id, name: person.name, email: person.email },
+			sourcePlanId: planId,
+			hasOwnVersion: isOwnVersion,
+			plan: this.planToFrontendShape(full as ExercisePlan),
+		};
+	}
+
+	getPersonPlan(planId: string, personId: string, actor: { id: string; role: UserRole }, lang: any) {
+		return this.personPlanResponse(planId, personId, actor, lang);
+	}
+
+	/**
+	 * Saves the coach's changes for one person only. The shared plan and everyone else on it are
+	 * untouched: the first save makes this person's own version, later saves update it.
+	 */
+	async savePersonPlan(planId: string, personId: string, dto: any, actor: { id: string; role: UserRole }, lang: any) {
+		const { person, current, isOwnVersion, isArabic } = await this.personPlanFor(planId, personId, actor, lang);
+		const days = toArray(dto?.program?.days);
+		if (!days.length) {
+			throw new BadRequestException(isArabic ? 'لازم يفضل يوم واحد على الأقل في الخطة' : 'Keep at least one day in the plan');
+		}
+		const input = {
+			name: dto?.name || current.name,
+			notes: dto?.notes !== undefined ? dto.notes : current.notes,
+			warmup: dto?.warmup !== undefined ? dto.warmup : current.warmup,
+			cardio: dto?.cardio !== undefined ? dto.cardio : current.cardio,
+			program: { days },
+		};
+		if (isOwnVersion) {
+			await this.updatePlanAndContent(current.id, input, lang, actor);
+		} else {
+			const copy = await this.createPlanWithContent(
+				{ ...input, isActive: true, userId: current.adminId ?? null },
+				lang,
+				actor,
+				{ ownerUserId: person.id, sourcePlanId: planId },
+			);
+			await this.userRepo.update({ id: person.id }, { activeExercisePlanId: copy.id });
+		}
+		await this.redisService.del(`active_plan:${person.id}`);
+		await this.invalidatePlanCaches(planId, actor.id);
+		return this.personPlanResponse(planId, personId, actor, lang);
+	}
+
+	/** Puts the person back on the shared plan and drops their own version. */
+	async resetPersonPlan(planId: string, personId: string, actor: { id: string; role: UserRole }, lang: any) {
+		const { person, current, isOwnVersion } = await this.personPlanFor(planId, personId, actor, lang);
+		if (isOwnVersion) {
+			await this.dataSource.transaction(async manager => {
+				await manager.update(User, { id: person.id }, { activeExercisePlanId: planId });
+				await this.deletePlanDeep(manager, current.id);
+			});
+			await this.redisService.del(`active_plan:${person.id}`);
+			await this.invalidatePlanCaches(planId, actor.id);
+		}
+		return this.personPlanResponse(planId, personId, actor, lang);
 	}
 
 	/* ---------- Cache Invalidation Methods ---------- */

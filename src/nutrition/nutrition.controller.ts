@@ -52,6 +52,22 @@ export class NutritionController {
     return this.nutritionService.assignMealPlan(id, userId, req?.user, lang);
   }
 
+  // One person's version of a shared plan: the coach edits it without touching anyone else.
+  @Get('meal-plans/:id/people/:userId')
+  getPersonMealPlan(@Param('id') id: string, @Param('userId') userId: string, @Request() req, @Query('lang') lang?: 'ar' | 'en') {
+    return this.nutritionService.getPersonMealPlan(id, userId, req?.user, lang);
+  }
+
+  @Put('meal-plans/:id/people/:userId')
+  savePersonMealPlan(@Param('id') id: string, @Param('userId') userId: string, @Body() body: any, @Request() req, @Query('lang') lang?: 'ar' | 'en') {
+    return this.nutritionService.savePersonMealPlan(id, userId, body, req?.user, lang);
+  }
+
+  @Post('meal-plans/:id/people/:userId/reset')
+  resetPersonMealPlan(@Param('id') id: string, @Param('userId') userId: string, @Request() req, @Query('lang') lang?: 'ar' | 'en') {
+    return this.nutritionService.resetPersonMealPlan(id, userId, req?.user, lang);
+  }
+
   @Get('meal-plans/:id/assignees')
   getMealPlanAssignees(@Param('id') id: string) {
     return this.nutritionService.getMealPlanAssignees(id);
