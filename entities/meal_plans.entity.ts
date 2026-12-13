@@ -101,6 +101,15 @@ export class MealPlan extends CoreEntity {
 	@Index()
 	@Column({ type: 'uuid', nullable: true })
 	adminId?: string | null;
+
+	/** Set on one person's own version of a shared plan (edited for them); hidden from plan lists. */
+	@Index()
+	@Column({ type: 'uuid', nullable: true })
+	ownerUserId?: string | null;
+
+	/** The shared plan this person's version came from. */
+	@Column({ type: 'uuid', nullable: true })
+	sourcePlanId?: string | null;
 }
 
 @Entity('meal_plan_days')

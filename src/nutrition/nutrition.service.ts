@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Logger, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, Between, Like, DataSource, IsNull } from 'typeorm';
 
@@ -80,7 +80,9 @@ function dayBoundsUTC(dateInput: string | Date) {
 }
 
 @Injectable()
-export class NutritionService {
+export class NutritionService implements OnModuleInit {
+  private readonly logger = new Logger('NutritionService');
+
   constructor(
     @InjectRepository(MealPlan) private mealPlanRepo: Repository<MealPlan>,
     @InjectRepository(MealPlanDay) private mealPlanDayRepo: Repository<MealPlanDay>,
@@ -101,6 +103,15 @@ export class NutritionService {
     private readonly dataSource: DataSource,
     private readonly foodsService: FoodsService,
   ) {}
+
+  /** Production runs with synchronize off: add the per-person columns at boot (additive, nullable). */
+  async onModuleInit() {
+    try {
+      for (const statement of PERSONAL_MEAL_PLAN_SCHEMA_STATEMENTS) await this.dataSource.query(statement);
+    } catch (error) {
+      this.logger.error(`Per-person meal plan columns could not be added: ${(error as Error)?.message || error}`);
+    }
+  }
 
   /** Catalog foods referenced anywhere in a create/update payload. */
   private async loadPlanFoods(dto: CreateMealPlanDto | UpdateMealPlanDto, user: any): Promise<FoodsById> {
@@ -299,7 +310,12 @@ export class NutritionService {
 
   /** ===================== MEAL PLANS ===================== */
 
-  async createMealPlan(createDto: CreateMealPlanDto, user: any, lang?: Lang): Promise<MealPlan> {
+  async createMealPlan(
+    createDto: CreateMealPlanDto,
+    user: any,
+    lang?: Lang,
+    personal?: { ownerUserId: string; source: MealPlan },
+  ): Promise<MealPlan> {
     const adminId = user.role === UserRole.COACH ? user?.adminId : user.id;
 
     const plan = this.mealPlanRepo.create({
@@ -307,8 +323,11 @@ export class NutritionService {
       desc: createDto.description || null,
       notes: createDto.notes || null,
       customizeDays: !!createDto.customizeDays,
-      adminId,
-      coachId: user.role === UserRole.COACH ? user.id : null,
+      // a person's own version stays in the same gym as the plan it came from
+      adminId: personal ? personal.source.adminId ?? null : adminId,
+      coachId: personal ? personal.source.coachId ?? null : user.role === UserRole.COACH ? user.id : null,
+      ownerUserId: personal?.ownerUserId ?? null,
+      sourcePlanId: personal?.source.id ?? null,
     });
     const foods = await this.loadPlanFoods(createDto, user);
 
@@ -423,9 +442,10 @@ export class NutritionService {
     const sortOrder = String(params.sortOrder || 'DESC').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
     // ✅ FAST LIST: no relations
+    // people's own versions never show as plans of their own
     const where = [
-      { adminId: IsNull(), ...(q ? { name: Like(`%${q}%`) } : {}) },
-      { adminId: user.id, ...(q ? { name: Like(`%${q}%`) } : {}) },
+      { adminId: IsNull(), ownerUserId: IsNull(), ...(q ? { name: Like(`%${q}%`) } : {}) },
+      { adminId: user.id, ownerUserId: IsNull(), ...(q ? { name: Like(`%${q}%`) } : {}) },
     ];
 
     const [records, total] = await this.mealPlanRepo.findAndCount({
@@ -440,11 +460,13 @@ export class NutritionService {
     const usageRaw = ids.length
       ? await this.userRepo
           .createQueryBuilder('u')
-          .select('u."activeMealPlanId"', 'planId')
+          // people on their own version still count for the plan it came from
+          .leftJoin('meal_plans', 'cp', 'cp.id = u."activeMealPlanId" AND cp."ownerUserId" = u.id')
+          .select('COALESCE(cp."sourcePlanId", u."activeMealPlanId")', 'planId')
           .addSelect('COUNT(*)', 'cnt')
           .where('u."adminId" = :adminId', { adminId: user.id })
-          .andWhere('u."activeMealPlanId" IN (:...ids)', { ids })
-          .groupBy('u."activeMealPlanId"')
+          .andWhere('COALESCE(cp."sourcePlanId", u."activeMealPlanId") IN (:...ids)', { ids })
+          .groupBy('COALESCE(cp."sourcePlanId", u."activeMealPlanId")')
           .getRawMany<{ planId: string; cnt: string }>()
       : [];
     const usageMap = new Map(usageRaw.map(r => [String(r.planId), Number(r.cnt || 0)]));
@@ -464,15 +486,20 @@ export class NutritionService {
     return this.hydratePlanRecipeItems(plan as any);
   }
 
-  async updateMealPlan(id: string, updateDto: UpdateMealPlanDto, user: any, lang?: Lang): Promise<MealPlan> {
-    const adminId = user.role === UserRole.COACH ? user?.adminId : user.id;
-
-    // load minimal plan to check ownership
+  async updateMealPlan(
+    id: string,
+    updateDto: UpdateMealPlanDto,
+    user: any,
+    lang?: Lang,
+    opts?: { personVersion?: boolean },
+  ): Promise<MealPlan> {
+    // A person's own version was already checked against the person; it keeps its gym.
     const existing = await this.mealPlanRepo.findOne({ where: { id } });
     if (!existing) throw new NotFoundException(t(lang, 'plan_not_found'));
+    const adminId = opts?.personVersion ? existing.adminId ?? null : user.role === UserRole.COACH ? user?.adminId : user.id;
 
     // ✅ basic ownership rule (غير super admin)
-    if (existing.adminId && existing.adminId !== adminId && user.role !== UserRole.SUPER_ADMIN) {
+    if (!opts?.personVersion && existing.adminId && existing.adminId !== adminId && user.role !== UserRole.SUPER_ADMIN) {
       throw new ForbiddenException(t(lang, 'forbidden_edit_others'));
     }
     const foods = await this.loadPlanFoods(updateDto, user);
@@ -608,8 +635,15 @@ export class NutritionService {
     const plan = await this.findMealPlanByIdSecure(planId, requester, lang);
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user) throw new NotFoundException(t(lang, 'user_not_found'));
+    // Already on their own version of this plan: keep it ("Back to original" resets it).
+    const current = user.activeMealPlanId ? await this.mealPlanRepo.findOne({ where: { id: user.activeMealPlanId } }) : null;
+    if (current && current.ownerUserId === user.id && current.sourcePlanId === planId) return;
     user.activeMealPlan = plan as any;
     await this.userRepo.save(user);
+    // Their own version of the previous plan is replaced by the new one.
+    const stale = await this.mealPlanRepo.find({ where: { ownerUserId: user.id } });
+    const replaced = stale.filter(p => p.id !== planId);
+    if (replaced.length) await this.mealPlanRepo.softRemove(replaced);
   }
 
   async getMealPlanAssignees(planId: string) {
@@ -623,9 +657,12 @@ export class NutritionService {
         'u.subscriptionStart AS "subscriptionStart"',
         'u.subscriptionEnd AS "subscriptionEnd"',
       ])
-      .where('u."activeMealPlanId" = :planId', { planId })
+      .addSelect('cp.id', 'ownPlanId')
+      .leftJoin('meal_plans', 'cp', 'cp.id = u."activeMealPlanId" AND cp."ownerUserId" = u.id AND cp.deleted_at IS NULL')
+      .where('(u."activeMealPlanId" = :planId OR cp."sourcePlanId" = :planId)', { planId })
       .orderBy('u.created_at', 'DESC')
       .getRawMany<{
+        ownPlanId: string | null;
         id: string;
         name: string;
         email: string;
@@ -635,10 +672,73 @@ export class NutritionService {
       }>();
 
     const now = new Date();
-    return rows.map(r => ({
+    return rows.map(({ ownPlanId, ...r }) => ({
       ...r,
       subscriptionActive: !r.subscriptionEnd || new Date(r.subscriptionEnd) >= now,
+      // true when this person has their own version, edited for them
+      hasOwnVersion: Boolean(ownPlanId),
     }));
+  }
+
+  /* ===================== One person's version of a shared plan ===================== */
+
+  /** Super admin: anyone. Admin: their gym's people. Coach: their own clients. */
+  private assertCanManagePerson(person: User, actor: { id: string; role: UserRole }, lang?: Lang) {
+    if (actor?.role === UserRole.SUPER_ADMIN) return;
+    if (actor?.role === UserRole.ADMIN && (person.adminId === actor.id || person.coachId === actor.id)) return;
+    if (actor?.role === UserRole.COACH && person.coachId === actor.id) return;
+    throw new ForbiddenException(isArabicLang(lang) ? 'مش مسموحلك تعدّل خطة الشخص ده' : "You cannot edit this person's plan");
+  }
+
+  private async personMealPlanFor(planId: string, personId: string, actor: { id: string; role: UserRole }, lang?: Lang) {
+    const person = await this.userRepo.findOne({ where: { id: personId } });
+    if (!person) throw new NotFoundException(t(lang, 'user_not_found'));
+    this.assertCanManagePerson(person, actor, lang);
+    const current = person.activeMealPlanId ? await this.mealPlanRepo.findOne({ where: { id: person.activeMealPlanId } }) : null;
+    const isOwnVersion = Boolean(current && current.ownerUserId === person.id && current.sourcePlanId === planId);
+    if (!current || (current.id !== planId && !isOwnVersion)) {
+      throw new BadRequestException(isArabicLang(lang) ? 'الخطة دي مش متعيّنة للشخص ده' : 'This plan is not assigned to this person');
+    }
+    return { person, current, isOwnVersion };
+  }
+
+  async getPersonMealPlan(planId: string, personId: string, actor: { id: string; role: UserRole }, lang?: Lang) {
+    const { person, current, isOwnVersion } = await this.personMealPlanFor(planId, personId, actor, lang);
+    const plan = await this.findMealPlanByIdSecure(current.id, actor, lang);
+    return {
+      person: { id: person.id, name: person.name, email: person.email },
+      sourcePlanId: planId,
+      hasOwnVersion: isOwnVersion,
+      plan,
+    };
+  }
+
+  /**
+   * Saves changes for one person only. The shared plan and everyone else on it are untouched:
+   * the first save makes this person's own version, later saves update it.
+   */
+  async savePersonMealPlan(planId: string, personId: string, dto: CreateMealPlanDto, actor: any, lang?: Lang) {
+    const { person, current, isOwnVersion } = await this.personMealPlanFor(planId, personId, actor, lang);
+    if (isOwnVersion) {
+      await this.updateMealPlan(current.id, dto as any, actor, lang, { personVersion: true });
+    } else {
+      const source = await this.mealPlanRepo.findOne({ where: { id: planId } });
+      if (!source) throw new NotFoundException(t(lang, 'plan_not_found'));
+      const copy = await this.createMealPlan({ ...dto, name: dto?.name || source.name }, actor, lang, { ownerUserId: person.id, source });
+      await this.userRepo.update({ id: person.id }, { activeMealPlanId: copy.id } as any);
+    }
+    return this.getPersonMealPlan(planId, personId, actor, lang);
+  }
+
+  /** Puts the person back on the shared plan and drops their own version. */
+  async resetPersonMealPlan(planId: string, personId: string, actor: { id: string; role: UserRole }, lang?: Lang) {
+    const { person, current, isOwnVersion } = await this.personMealPlanFor(planId, personId, actor, lang);
+    if (isOwnVersion) {
+      await this.userRepo.update({ id: person.id }, { activeMealPlanId: planId } as any);
+      // soft: meal logs may point at this version's meals
+      await this.mealPlanRepo.softRemove(current);
+    }
+    return this.getPersonMealPlan(planId, personId, actor, lang);
   }
 
   async getClientMealPlan(userId: string): Promise<MealPlan> {
@@ -896,7 +996,7 @@ export class NutritionService {
   async getNutritionStats(user?: { id: string; role: UserRole; adminId?: string | null }) {
     const ownerId = user?.role === UserRole.COACH ? user?.adminId : user?.id;
     const globalPlansCount = await this.mealPlanRepo.count({ where: { isActive: true, adminId: IsNull() } });
-    const myPlansCount = ownerId ? await this.mealPlanRepo.count({ where: { isActive: true, adminId: ownerId } }) : 0;
+    const myPlansCount = ownerId ? await this.mealPlanRepo.count({ where: { isActive: true, adminId: ownerId, ownerUserId: IsNull() } }) : 0;
     return { totals: { globalPlansCount, myPlansCount } };
   }
 
@@ -911,4 +1011,15 @@ export class NutritionService {
       target: { calories: 2300, protein: 180, carbs: 220, fat: 70 },
     };
   }
+}
+
+/** Mirrors the MealPlan columns ownerUserId/sourcePlanId; additive, existing rows untouched. */
+export const PERSONAL_MEAL_PLAN_SCHEMA_STATEMENTS = [
+  `ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS "ownerUserId" uuid NULL`,
+  `ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS "sourcePlanId" uuid NULL`,
+  `CREATE INDEX IF NOT EXISTS "IDX_meal_plans_owner_user" ON meal_plans ("ownerUserId")`,
+];
+
+function isArabicLang(lang?: string) {
+  return String(lang || '').toLowerCase().startsWith('ar');
 }

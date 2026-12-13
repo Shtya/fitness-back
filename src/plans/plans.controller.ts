@@ -117,6 +117,28 @@ export class PlanController {
     return this.svc.bulkAssign(planId, dto, { id: req.user.id, role: req.user.role });
   }
 
+  // One person's version of a shared plan: the coach edits it without touching anyone else.
+  @Get(':id/people/:userId')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.COACH)
+  personPlan(@Param('id') id: string, @Param('userId') userId: string, @Req() req: any, @Query('lang') lang: any) {
+    return this.svc.getPersonPlan(id, userId, { id: req.user.id, role: req.user.role }, lang);
+  }
+
+  @Put(':id/people/:userId')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.COACH)
+  savePersonPlan(@Param('id') id: string, @Param('userId') userId: string, @Body() body: any, @Req() req: any, @Query('lang') lang: any) {
+    return this.svc.savePersonPlan(id, userId, body?.payload ?? body, { id: req.user.id, role: req.user.role }, lang);
+  }
+
+  @Post(':id/people/:userId/reset')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.COACH)
+  resetPersonPlan(@Param('id') id: string, @Param('userId') userId: string, @Req() req: any, @Query('lang') lang: any) {
+    return this.svc.resetPersonPlan(id, userId, { id: req.user.id, role: req.user.role }, lang);
+  }
+
   @Get(':id/assignees')
   @UseGuards(JwtAuthGuard, RolesGuard)
   async assignees(@Param('id') id: string) {
