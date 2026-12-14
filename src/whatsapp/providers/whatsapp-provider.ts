@@ -9,7 +9,13 @@ export type WhatsAppProviderEvent =
 			reason?: string;
 	  }
 	| { type: 'message'; message: NormalizedWhatsAppMessage }
-	| { type: 'message_status'; providerMessageId: string; status: string }
+	| {
+			type: 'message_status';
+			providerMessageId: string;
+			status: string;
+			/** WhatsApp's error code when it refused the message (e.g. 463, 479). */
+			errorCode?: string | null;
+	  }
 	| {
 			type: 'message_reactions';
 			providerMessageId: string;

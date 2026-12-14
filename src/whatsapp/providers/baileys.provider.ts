@@ -3565,7 +3565,17 @@ export class BaileysProvider implements WhatsAppProvider {
 					if (raw && typeof raw === 'object') {
 						(raw as any).status = item?.update?.status;
 					}
-					this.emit({ type: 'message_status', providerMessageId, status });
+					// WhatsApp answered the send with an error: keep its code, it is the only clue to why.
+					const errorCode =
+						status === 'failed'
+							? String(item?.update?.messageStubParameters?.[0] ?? '').trim() || null
+							: null;
+					if (status === 'failed') {
+						this.logger.warn(
+							`[WA] WhatsApp refused message id=${providerMessageId} chat=${jidOf(item?.key?.remoteJid) || '?'} code=${errorCode || 'none'}`,
+						);
+					}
+					this.emit({ type: 'message_status', providerMessageId, status, errorCode });
 				}
 				if (status !== 'read' && status !== 'played') continue;
 				const fromMe = Boolean(item?.key?.fromMe ?? item?.update?.key?.fromMe);
