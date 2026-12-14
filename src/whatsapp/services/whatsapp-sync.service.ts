@@ -1432,10 +1432,22 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				if (!message) return;
 				const nextStatus = preferWhatsAppAckStatus(message.status, event.status);
 				if (nextStatus && nextStatus !== message.status) {
+					const errorCode = nextStatus === 'failed' ? event.errorCode || null : null;
 					await this.messageRepo.update(message.id, {
 						status: nextStatus as WhatsAppMessageStatus,
 						statusUpdatedAt: new Date(),
-					});
+						// Why WhatsApp refused it, for the message's failure card.
+						...(errorCode
+							? {
+									raw: {
+										...((message as any).raw && typeof (message as any).raw === 'object'
+											? (message as any).raw
+											: {}),
+										__sendErrorCode: String(errorCode),
+									},
+								}
+							: {}),
+					} as any);
 					message.status = nextStatus as WhatsAppMessageStatus;
 				}
 				const scope = await this.emitScopedConversationEvent(
@@ -1445,6 +1457,9 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 						messageId: message.id,
 						providerMessageId: event.providerMessageId,
 						status: message.status,
+						...(message.status === 'failed' && event.errorCode
+							? { errorCode: String(event.errorCode) }
+							: {}),
 					},
 					accountId,
 				);
@@ -8521,7 +8536,15 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			user.id,
 			this.access.canSeeAllConversations(user, accountAccess),
 		);
-		const stat = await fs.stat(durablePath);
+		// WhatsApp already has the message from here on. A local step that fails below (the
+		// upload removed by the browser that gave up waiting, a copy that cannot be written)
+		// must not answer "failed": the person would see Retry on a message that was sent.
+		const stat = await fs.stat(durablePath).catch((error) => {
+			this.logger.warn(
+				`Sent media ${id} but its local file is gone (${error instanceof Error ? error.message : String(error)}); saving it without a local copy`,
+			);
+			return null;
+		});
 		const attachmentType =
 			input.type === 'voice' ? 'ptt' : input.type === 'audio' ? 'audio' : input.type;
 		const saved = await this.persistMessage(
@@ -8540,7 +8563,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 						type: attachmentType,
 						mimeType: mimeGuess,
 						fileName: sendFileName,
-						fileSizeBytes: stat.size,
+						fileSizeBytes: stat?.size ?? null,
 						providerMediaId: id,
 					},
 				],
@@ -8555,30 +8578,42 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		}
 		// Always bind a durable copy — upsert may have created the row first, and the
 		// outgoing upload path must not be the only copy (FE / cleanup can remove it).
-		await this.bindOutboundLocalAttachment({
-			accountId: conversation.accountId,
-			providerMessageId: id,
-			messageId: saved.id,
-			sourcePath: durablePath,
-			mimeType: mimeGuess,
-			attachmentType,
-			fileName: sendFileName,
-			fileSizeBytes: stat.size,
-		});
+		if (stat) {
+			await this.bindOutboundLocalAttachment({
+				accountId: conversation.accountId,
+				providerMessageId: id,
+				messageId: saved.id,
+				sourcePath: durablePath,
+				mimeType: mimeGuess,
+				attachmentType,
+				fileName: sendFileName,
+				fileSizeBytes: stat.size,
+			}).catch((error) =>
+				this.logger.warn(
+					`Sent media ${id} but could not keep a local copy: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
+		}
 		const refreshed = await this.messageRepo.findOne({
 			where: { id: saved.id },
 			relations: ['attachments', 'senderUser'],
 		});
 		const outbound = refreshed || saved;
 		this.attachReplyPreviews([outbound]);
-		await this.audit.write({
-			actorUserId: user.id,
-			accountId: conversation.accountId,
-			action: 'whatsapp.message.media_sent',
-			targetType: 'WhatsAppMessage',
-			targetId: saved.id,
-			metadata: { conversationId, type: input.type },
-		});
+		await this.audit
+			.write({
+				actorUserId: user.id,
+				accountId: conversation.accountId,
+				action: 'whatsapp.message.media_sent',
+				targetType: 'WhatsAppMessage',
+				targetId: saved.id,
+				metadata: { conversationId, type: input.type },
+			})
+			.catch((error) =>
+				this.logger.warn(
+					`Could not audit sent media ${id}: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
 		prepareMessagesForClient([outbound]);
 		return { ok: true, message: outbound, providerResult: { id } };
 	}

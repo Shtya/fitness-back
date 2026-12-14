@@ -289,6 +289,47 @@ describe('WhatsAppSyncService queue and realtime coalescing', () => {
 			);
 		});
 
+		it('keeps the code WhatsApp gave when it refused a message', async () => {
+			const { service, gateway, conversationRepo } = createService();
+			conversationRepo.findOne.mockResolvedValue({ id: 'conversation-1', assignedUserId: null });
+			const update = jest.fn().mockResolvedValue(undefined);
+			(service as any).messageRepo = {
+				findOne: jest.fn().mockResolvedValue({
+					id: 'm1',
+					conversationId: 'conversation-1',
+					providerMessageId: 'wamid-1',
+					status: 'sent',
+					direction: 'outbound',
+					raw: { key: { id: 'wamid-1' } },
+				}),
+				update,
+			};
+			(service as any).scheduleConversationUpdated = jest.fn();
+
+			await (service as any).handleProviderEvent('account-1', {
+				type: 'message_status',
+				providerMessageId: 'wamid-1',
+				status: 'failed',
+				errorCode: '479',
+			});
+			await (service as any).whenPersistIdle();
+
+			expect(update).toHaveBeenCalledWith(
+				'm1',
+				expect.objectContaining({
+					status: 'failed',
+					raw: { key: { id: 'wamid-1' }, __sendErrorCode: '479' },
+				}),
+			);
+			expect(gateway.emitConversationEvent).toHaveBeenCalledWith(
+				'conversation-1',
+				'message_status',
+				expect.objectContaining({ status: 'failed', errorCode: '479' }),
+				'account-1',
+				expect.anything(),
+			);
+		});
+
 		it('caches the scope lookup across an ack burst', async () => {
 			const { service, conversationRepo } = createService();
 			conversationRepo.findOne.mockResolvedValue({ id: 'c1', assignedUserId: null });
@@ -367,6 +408,53 @@ describe('WhatsAppSyncService queue and realtime coalescing', () => {
 				},
 			),
 		).rejects.toBeInstanceOf(BadRequestException);
+	});
+
+	it('answers success for media WhatsApp already took, even if the local file is gone', async () => {
+		const os = require('os');
+		const fsp = require('fs/promises');
+		const path = require('path');
+		const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wa-media-'));
+		const previousRoot = process.env.WHATSAPP_MEDIA_ROOT;
+		process.env.WHATSAPP_MEDIA_ROOT = root;
+		try {
+			const dir = path.join(root, 'outgoing', 'account-1', 'user-1');
+			await fsp.mkdir(dir, { recursive: true });
+			const file = path.join(dir, 'photo.jpg');
+			await fsp.writeFile(file, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+			const { service } = createService();
+			(service as any).assertConversationVisible = jest.fn().mockResolvedValue({
+				conversation: { id: 'conversation-1', accountId: 'account-1', providerChatId: '201000000000@c.us' },
+				accountAccess: { canUse: true, account: {} },
+			});
+			// The browser gave up waiting and removed its upload while WhatsApp was sending it.
+			const sendMedia = jest.fn(async () => {
+				await fsp.rm(file, { force: true });
+				return { key: { id: 'P1' } };
+			});
+			(service as any).requireProvider = jest.fn().mockReturnValue({ sendMedia });
+			(service as any).markReadAfterReply = jest.fn().mockResolvedValue(undefined);
+			const persistMessage = jest.fn().mockResolvedValue({ id: 'row-1', attachments: [] });
+			(service as any).persistMessage = persistMessage;
+			const bind = jest.fn();
+			(service as any).bindOutboundLocalAttachment = bind;
+			(service as any).messageRepo = { findOne: jest.fn().mockResolvedValue(null) };
+			(service as any).attachReplyPreviews = jest.fn();
+
+			const result = await service.sendMedia({ id: 'user-1' } as any, 'conversation-1', {
+				type: 'image',
+				fileId: 'outgoing/account-1/user-1/photo.jpg',
+			});
+
+			expect(sendMedia).toHaveBeenCalledTimes(1);
+			expect(result.ok).toBe(true);
+			expect(persistMessage.mock.calls[0][1].providerMessageId).toBe('P1');
+			expect(bind).not.toHaveBeenCalled();
+		} finally {
+			if (previousRoot === undefined) delete process.env.WHATSAPP_MEDIA_ROOT;
+			else process.env.WHATSAPP_MEDIA_ROOT = previousRoot;
+			await fsp.rm(root, { recursive: true, force: true });
+		}
 	});
 
 	it('coalesces concurrent sends with the same client message id', async () => {
