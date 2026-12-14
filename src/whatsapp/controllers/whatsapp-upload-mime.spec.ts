@@ -27,6 +27,16 @@ describe('which files can be sent from the composer', () => {
 		expect(resolveOutgoingUploadMime('text/csv', 'list.csv')).toBe('text/csv');
 	});
 
+	it('accepts audio under the other names systems give it (Windows .m4a is audio/x-m4a)', () => {
+		expect(resolveOutgoingUploadMime('audio/x-m4a', 'New Recording.m4a')).toBe('audio/mp4');
+		expect(resolveOutgoingUploadMime('audio/m4a', 'memo.m4a')).toBe('audio/mp4');
+		expect(resolveOutgoingUploadMime('audio/mp3', 'song.mp3')).toBe('audio/mpeg');
+		expect(resolveOutgoingUploadMime('audio/x-wav', 'take.wav')).toBe('audio/wav');
+		expect(resolveOutgoingUploadMime('audio/x-aac', 'clip.aac')).toBe('audio/aac');
+		expect(resolveOutgoingUploadMime('', 'New Recording 2.m4a')).toBe('audio/mp4');
+		expect(resolveOutgoingUploadMime('application/octet-stream', 'a.mp3')).toBe('audio/mpeg');
+	});
+
 	it('refuses files a browser would run as a page from our domain', () => {
 		expect(resolveOutgoingUploadMime('text/html', 'page.html')).toBeNull();
 		expect(resolveOutgoingUploadMime('image/svg+xml', 'logo.svg')).toBeNull();

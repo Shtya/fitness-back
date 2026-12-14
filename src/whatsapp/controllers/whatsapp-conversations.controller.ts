@@ -120,6 +120,23 @@ const MIME_ALIASES: Record<string, string> = {
 	'multipart/x-zip': 'application/zip',
 	'application/x-rar': 'application/vnd.rar',
 	'application/x-rar-compressed': 'application/vnd.rar',
+	// Audio: Windows / Chrome name .m4a files audio/x-m4a (Sound Recorder, iPhone voice memos),
+	// and other systems use their own old names for the same formats.
+	'audio/x-m4a': 'audio/mp4',
+	'audio/m4a': 'audio/mp4',
+	'audio/mp4a-latm': 'audio/mp4',
+	'audio/x-mp4': 'audio/mp4',
+	'audio/mp3': 'audio/mpeg',
+	'audio/x-mp3': 'audio/mpeg',
+	'audio/x-mpeg': 'audio/mpeg',
+	'audio/mpeg3': 'audio/mpeg',
+	'audio/x-mpeg-3': 'audio/mpeg',
+	'audio/x-wav': 'audio/wav',
+	'audio/wave': 'audio/wav',
+	'audio/vnd.wave': 'audio/wav',
+	'audio/x-aac': 'audio/aac',
+	'audio/opus': 'audio/ogg',
+	'audio/x-opus+ogg': 'audio/ogg',
 };
 
 /** Extension → type for documents the browser sent without a useful type. */
@@ -188,6 +205,11 @@ function inferOutgoingMediaMime(originalName: string): string | null {
 	if (/\.3gp$/i.test(lower)) return 'video/3gpp';
 	if (/\.avi$/i.test(lower)) return 'video/x-msvideo';
 	if (/\.pdf$/i.test(lower)) return 'application/pdf';
+	if (/\.m4a$/i.test(lower)) return 'audio/mp4';
+	if (/\.mp3$/i.test(lower)) return 'audio/mpeg';
+	if (/\.(ogg|opus|oga)$/i.test(lower)) return 'audio/ogg';
+	if (/\.wav$/i.test(lower)) return 'audio/wav';
+	if (/\.aac$/i.test(lower)) return 'audio/aac';
 	return null;
 }
 
