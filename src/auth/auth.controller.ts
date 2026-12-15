@@ -164,6 +164,7 @@ export class AuthController {
 
 	/* ---------------------- Super Admin utilities ---------------------- */
 	@UseGuards(JwtAuthGuard, RolesGuard)
+	@Roles(UserRole.SUPER_ADMIN)
 	@Get('super-admin/admins')
 	async listAdminsForSuper(
 		@Query('page') page?: string,
@@ -210,8 +211,8 @@ export class AuthController {
 	@Get('coaches')
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(UserRole.ADMIN, UserRole.COACH)
-	listCoaches(@Query('includeTrainers') includeTrainers?: string) {
-		return this.authService.listCoaches(includeTrainers === '1' || includeTrainers === 'true');
+	listCoaches(@Req() req: any) {
+		return this.authService.listCoaches(req.user);
 	}
 
 	// Assign a coach to a user (client or trainer). Admin and Coach can do it.
@@ -226,37 +227,34 @@ export class AuthController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
 	@Get('admin/:adminId/coaches')
-	async getCoachesByAdmin(@Param('adminId') adminId: string, @Query('page') page?: string, @Query('limit') limit?: string, @Query('search') search?: string) {
-		return this.authService.getCoachesByAdmin(adminId, { page, limit, search });
+	async getCoachesByAdmin(@Param('adminId') adminId: string, @Req() req: any, @Query('page') page?: string, @Query('limit') limit?: string, @Query('search') search?: string) {
+		return this.authService.getCoachesByAdmin(adminId, { page, limit, search }, req.user);
 	}
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
+	@Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
 	@Get('admin/:adminId/clients')
 	async getClientsByAdmin(
 		@Param('adminId') adminId: string,
+		@Req() req: any,
 		@Query('page') page?: string,
 		@Query('limit') limit?: string,
 		@Query('search') search?: string,
 		@Query('coachId') coachId?: string, // ✅ هنا
 	) {
-		console.log(coachId);
 		return this.authService.getClientsByAdmin(adminId, {
 			page,
 			limit,
 			search,
 			coachId, // ✅ نبعته للـ service
-		});
+		}, req.user);
 	}
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
 	@Get('coach/:coachId/clients')
 	async getClientsByCoach(@Param('coachId') coachId: string, @Req() req: any, @Query('page') page?: string, @Query('limit') limit?: string, @Query('search') search?: string) {
-		const actor = req.user as { id: string; role: UserRole };
-		const allow = actor.role === UserRole.ADMIN || actor.role === UserRole.SUPER_ADMIN || (actor.role === UserRole.COACH && actor.id === coachId);
-		if (!allow) throw new BadRequestException('Not allowed');
-
-		return this.authService.getClientsByCoach(coachId, { page, limit, search });
+		return this.authService.getClientsByCoach(coachId, { page, limit, search }, req.user);
 	}
 
 	/* -------- New: Stats -------- */
@@ -270,8 +268,8 @@ export class AuthController {
 	@Get('user/:id')
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
-	async getUserById(@Param('id') id: string) {
-		return this.authService.getUserById(id);
+	async getUserById(@Param('id') id: string, @Req() req: any) {
+		return this.authService.getUserById(id, req.user);
 	}
 
 	@Put('user/:id')
@@ -283,8 +281,8 @@ export class AuthController {
 
 	@Get('coaches/select')
 	@UseGuards(JwtAuthGuard)
-	async getCoachesForSelect() {
-		return this.authService.getCoachesForSelect();
+	async getCoachesForSelect(@Req() req: any) {
+		return this.authService.getCoachesForSelect(req.user);
 	}
 
 

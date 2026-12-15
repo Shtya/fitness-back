@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'crypto';
+import { ARABIC_FONTS, LATIN_FONTS, sanitizeBrandingSettings } from './branding-settings';
 
 /** Safe fallback branding when tenant has no custom values. */
 export const DEFAULT_BRANDING = {
@@ -45,7 +46,7 @@ export const DEFAULT_BRANDING = {
   borderRadius: 10,
   buttonRadius: 12,
   cardRadius: 16,
-  themeMode: 'system' as const,
+  themeMode: 'light' as 'light' | 'dark' | 'system',
   brandingVersion: 1,
   customCssJson: null as Record<string, unknown> | null,
   paletteKey: 'blue' as string | null,
@@ -76,17 +77,40 @@ export function slugifyTenant(input: string): string {
 
 export function mergeBranding<T extends Record<string, any>>(row?: T | null) {
   const base = { ...DEFAULT_BRANDING };
-  if (!row) return { ...base, brandingVersion: 1 };
-  const out: any = { ...base };
+  const out: any = { ...base, settings: sanitizeBrandingSettings((row as any)?.settings) };
+  if (!row) return out as typeof base & { settings: ReturnType<typeof sanitizeBrandingSettings>; updatedAt?: Date };
   for (const key of Object.keys(base)) {
     const v = (row as any)[key];
     if (v !== undefined && v !== null && v !== '') out[key] = v;
   }
+  // The platform's own names only fit its own app name. New organizations are created with a
+  // copy of them, so a stored copy counts as "not chosen yet" too.
+  if (out.appName !== base.appName) {
+    if (out.shortName === base.shortName) out.shortName = out.appName;
+    if (out.companyName === base.companyName) out.companyName = out.appName;
+    if (out.tagline === base.tagline) out.tagline = null;
+  }
+  // A value saved before validation existed must not reach the app.
+  for (const key of Object.keys(base)) {
+    if (key.endsWith('Color') && !isValidHexColor(out[key])) out[key] = (base as any)[key];
+  }
+  if (!(LATIN_FONTS as readonly string[]).includes(out.fontFamily)) out.fontFamily = base.fontFamily;
+  if (!(ARABIC_FONTS as readonly string[]).includes(out.arabicFontFamily)) out.arabicFontFamily = base.arabicFontFamily;
   out.brandingVersion = Number(row.brandingVersion || 1);
   out.id = (row as any).id;
   out.tenantId = (row as any).tenantId;
   out.updatedAt = (row as any).updated_at || (row as any).updatedAt;
-  return out;
+  return out as typeof base & { settings: ReturnType<typeof sanitizeBrandingSettings>; updatedAt?: Date };
+}
+
+/**
+ * What anyone may see before signing in: look and texts only. No organization id, slug,
+ * status, owner or version history, so it reveals nothing about the account behind an email.
+ */
+export function anonymousBrandingPayload(branding: ReturnType<typeof mergeBranding>) {
+  const { branding: full } = publicBrandingPayload(branding, { id: '', name: '', slug: '', status: '' });
+  const { updatedAt: _updatedAt, ...visible } = full;
+  return { tenant: { name: branding.appName }, branding: visible };
 }
 
 export function publicBrandingPayload(branding: ReturnType<typeof mergeBranding>, tenant: { id: string; name: string; slug: string; status: string }) {
@@ -137,6 +161,7 @@ export function publicBrandingPayload(branding: ReturnType<typeof mergeBranding>
         darkTextPrimary: branding.darkTextPrimaryColor,
         darkTextSecondary: branding.darkTextSecondaryColor,
         darkBorder: branding.darkBorderColor,
+        ...branding.settings.colors,
       },
       radius: {
         border: branding.borderRadius,
@@ -148,6 +173,11 @@ export function publicBrandingPayload(branding: ReturnType<typeof mergeBranding>
         arabicFontFamily: branding.arabicFontFamily,
       },
       themeMode: branding.themeMode,
+      style: branding.settings.style,
+      texts: branding.settings.texts,
+      contact: branding.settings.contact,
+      navigation: branding.settings.navigation,
+      headerImageUrl: branding.settings.images.header,
       paletteKey: branding.paletteKey,
       brandingVersion: branding.brandingVersion,
       updatedAt: branding.updatedAt,

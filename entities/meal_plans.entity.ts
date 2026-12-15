@@ -338,8 +338,9 @@ export class MealLog extends CoreEntity {
 	@Column({ type: 'varchar', length: 100 })
 	dayName!: string;
 
-	@Column({ type: 'int' })
-	mealIndex!: number;
+	/** null: the supplements of the whole day. */
+	@Column({ type: 'int', nullable: true })
+	mealIndex!: number | null;
 
 	@Column({ type: 'varchar', length: 200, nullable: true })
 	mealTitle!: string | null;

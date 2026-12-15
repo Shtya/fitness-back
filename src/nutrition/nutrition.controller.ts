@@ -5,9 +5,10 @@ import { LogMealDto } from './dto/log-meal.dto';
 import { CreateSuggestionDto } from './dto/suggestion.dto';
 import { JwtAuthGuard } from 'src/auth/guard/jwt-auth.guard';
 import { UpdateMealPlanDto } from './dto/update-meal-plan.dto';
+import { PersonAccessGuard } from 'src/auth/guard/person-access.guard';
 
 @Controller('nutrition')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PersonAccessGuard)
 export class NutritionController {
   constructor(private readonly nutritionService: NutritionService) {}
 

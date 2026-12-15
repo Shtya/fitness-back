@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException, ConflictException, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, UnauthorizedException, ConflictException, NotFoundException, BadRequestException, ForbiddenException, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Not, In, IsNull } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
@@ -15,6 +15,9 @@ import { FoodSuggestion, MealPlan } from '../../entities/meal_plans.entity';
 import { PageAccessService } from '../page-access/page-access.service';
 
 type ProfileActor = { id: string; role: UserRole; adminId?: string | null; coachId?: string | null };
+
+/** Hash of a random value nobody knows, same cost as real ones. Compared when the account does not exist. */
+const ABSENT_USER_HASH = '$2b$12$fQcNEyAfGpUAwcY0admJQOw2L3Yjqn.x028E.HQVWwn42M9wdGq1e';
 
 @Injectable()
 export class AuthService {
@@ -52,10 +55,8 @@ export class AuthService {
 	}
 
 	/** Return coaches created/owned by an admin (via adminId) */
-	async getCoachesByAdmin(adminId: string, opts?: { page?: string | number; limit?: string | number; search?: string }) {
-		// Optional: if you want to limit to the caller admin only, uncomment and pass req.user.id to this method.
-		// this.ensureSameAdminOrThrow(requestingAdminId, adminId);
-
+	async getCoachesByAdmin(adminId: string, opts: { page?: string | number; limit?: string | number; search?: string }, actor: ProfileActor) {
+		this.assertIsAdminTree(adminId, actor);
 		const { page, limit, skip } = parsePagination(opts?.page, opts?.limit, { maxLimit: 500 });
 		const qb = this.userRepo.createQueryBuilder('u').select(['u.id', 'u.name', 'u.email', 'u.phone', 'u.status', 'u.created_at', 'u.lastLogin']).where('u.role = :role', { role: UserRole.COACH }).andWhere('u.adminId = :adminId', { adminId }).orderBy('u.created_at', 'DESC').skip(skip).take(limit);
 
@@ -251,6 +252,27 @@ export class AuthService {
 		throw new ForbiddenException('User is not under your administration');
 	}
 
+	/** Admin-tree listings belong to that admin alone (and the super admin). */
+	private assertIsAdminTree(adminId: string, actor: ProfileActor) {
+		if (actor?.role === UserRole.SUPER_ADMIN) return;
+		if (actor?.role === UserRole.ADMIN && actor.id === adminId) return;
+		throw new ForbiddenException('Not your organization');
+	}
+
+	/** The coaches an actor may pick from: everyone for the super admin, else their own organization. */
+	private coachScope(actor: ProfileActor, roles: UserRole[]) {
+		if (actor?.role === UserRole.SUPER_ADMIN) return [{ role: In(roles) }];
+		if (!actor?.id) throw new ForbiddenException('Unauthorized');
+		const orgAdminId = actor.role === UserRole.ADMIN ? actor.id : actor.adminId;
+		// Own row first: a coach without an admin still sees themselves.
+		const scope: any[] = [{ id: actor.id, role: In(roles) }];
+		if (orgAdminId) {
+			scope.push({ adminId: orgAdminId, role: UserRole.COACH });
+			if (orgAdminId !== actor.id) scope.push({ id: orgAdminId, role: In(roles) });
+		}
+		return scope;
+	}
+
 	private isCoachOf(target: User, actor: ProfileActor) {
 		const canCoach = actor?.role === UserRole.COACH || actor?.role === UserRole.ADMIN;
 		return canCoach && !!actor.id && target.role === UserRole.CLIENT && target.coachId === actor.id;
@@ -265,6 +287,32 @@ export class AuthService {
 			this.isOwnedByAdmin(target, actor) ||
 			this.isCoachOf(target, actor)
 		);
+	}
+
+	/** Profile values within sensible limits; null clears a number. */
+	private checkedProfileValue(field: string, value: unknown) {
+		const ranges: Record<string, [number, number]> = {
+			defaultRestSeconds: [10, 600],
+			caloriesTarget: [500, 10000],
+			proteinPerDay: [0, 1000],
+			carbsPerDay: [0, 2000],
+			fatsPerDay: [0, 1000],
+			FiberTarget: [0, 200],
+		};
+		if (ranges[field]) {
+			if (value === null || value === '') return null;
+			const n = Number(value);
+			const [min, max] = ranges[field];
+			if (!Number.isFinite(n) || n < min || n > max) throw new BadRequestException(`${field} must be between ${min} and ${max}`);
+			return field === 'defaultRestSeconds' ? Math.round(n) : n;
+		}
+		if ((field === 'gender' || field === 'activityLevel') && value === '') return null;
+		if (field === 'name' && !String(value ?? '').trim()) throw new BadRequestException('Name is required');
+		if (field === 'gender' && value !== null && !['male', 'female'].includes(String(value))) throw new BadRequestException('Invalid gender');
+		if (field === 'activityLevel' && value !== null && !['sedentary', 'light', 'moderate', 'active', 'very_active', 'athlete'].includes(String(value))) throw new BadRequestException('Invalid activity level');
+		if (value !== null && typeof value !== 'string') throw new BadRequestException(`${field} must be text`);
+		const limit = field === 'notes' ? 2000 : 120;
+		return typeof value === 'string' ? value.trim().slice(0, limit) : value;
 	}
 
 	private assertCanEditProfile(target: User, actor: ProfileActor) {
@@ -288,13 +336,13 @@ export class AuthService {
 		if (!user) throw new NotFoundException('User not found');
 		this.assertCanEditProfile(user, actor);
 
-		// Only allow updating specific fields
-		const allowedFields = ['name', 'phone', 'gender', 'membership', 'defaultRestSeconds', 'FiberTarget', 'caloriesTarget', 'proteinPerDay', 'carbsPerDay', 'fatsPerDay', 'activityLevel', 'notes'];
-
+		// Only allow updating specific fields. Membership is set by staff, not by the client.
+		const allowedFields = ['name', 'phone', 'gender', 'defaultRestSeconds', 'FiberTarget', 'caloriesTarget', 'proteinPerDay', 'carbsPerDay', 'fatsPerDay', 'activityLevel', 'notes'];
+		if (actor?.role !== UserRole.CLIENT) allowedFields.push('membership');
 
 		allowedFields.forEach(field => {
-			if (dto[field] !== undefined) {
-				(user as any)[field] = dto[field];
+			if (dto?.[field] !== undefined) {
+				(user as any)[field] = this.checkedProfileValue(field, dto[field]);
 			}
 		});
 
@@ -322,7 +370,8 @@ export class AuthService {
 	}
 
 
-	async getClientsByAdmin(adminId: string, opts?: { page?: string | number; limit?: string | number; search?: string; coachId?: string }) {
+	async getClientsByAdmin(adminId: string, opts: { page?: string | number; limit?: string | number; search?: string; coachId?: string }, actor: ProfileActor) {
+		this.assertIsAdminTree(adminId, actor);
 		const { page, limit, skip } = parsePagination(opts?.page, opts?.limit, { maxLimit: 500 });
 
 		const qb = this.userRepo
@@ -399,7 +448,11 @@ export class AuthService {
 	}
 
 	/** Return clients assigned to a coach (via coachId) */
-	async getClientsByCoach(coachId: string, opts?: { page?: string | number; limit?: string | number; search?: string }) {
+	async getClientsByCoach(coachId: string, opts: { page?: string | number; limit?: string | number; search?: string }, actor: ProfileActor) {
+		if (actor?.role !== UserRole.SUPER_ADMIN && actor?.id !== coachId) {
+			const coach = actor?.role === UserRole.ADMIN && isUUID(coachId) ? await this.userRepo.findOne({ where: { id: coachId } }) : null;
+			if (coach?.role !== UserRole.COACH || coach.adminId !== actor.id) throw new ForbiddenException('Coach not under your administration');
+		}
 		const { page, limit, skip } = this.normPaged(opts);
 		const qb = this.userRepo.createQueryBuilder('u').select(['u.id', 'u.name', 'u.email', 'u.phone', 'u.status', 'u.created_at', 'u.adminId']).where('u.role = :role', { role: UserRole.CLIENT }).andWhere('u.coachId = :coachId', { coachId }).orderBy('u.created_at', 'DESC').skip(skip).take(limit);
 
@@ -519,14 +572,14 @@ export class AuthService {
 						qb.andWhere('1=0');
 					}
 				}
+			} else if (actor.role === UserRole.COACH) {
+				// Coach sees only their clients, whether or not the caller asked for myOnly
+				qb.andWhere('user.role = :clientRole AND user.coachId = :coachId', {
+					clientRole: UserRole.CLIENT,
+					coachId: actor.id,
+				});
 			} else if (myOnly) {
-				if (actor.role === UserRole.COACH) {
-					// Coach sees only their clients
-					qb.andWhere('user.role = :clientRole AND user.coachId = :coachId', {
-						clientRole: UserRole.CLIENT,
-						coachId: actor.id,
-					});
-				} else if (actor.role === UserRole.CLIENT) {
+				if (actor.role === UserRole.CLIENT) {
 					// Client sees only their coach (0..1)
 					const me = await this.userRepo.findOne({ where: { id: actor.id } });
 					const coachId = me?.coachId ?? '00000000-0000-0000-0000-000000000000';
@@ -903,6 +956,7 @@ export class AuthService {
 		if (coachId) {
 			const coach = await this.userRepo.findOne({ where: { id: coachId } });
 			if (!coach) throw new NotFoundException('Coach not found');
+			this.assertCanAssignTo(coach, actor);
 			user.coach = coach;
 			user.coachId = coach.id;
 			if (actor?.role === UserRole.SUPER_ADMIN && coach.adminId) user.adminId = coach.adminId;
@@ -1019,16 +1073,17 @@ export class AuthService {
 	}
 
 	// ADD in AuthService
-	async listCoaches(includeTrainers = true) {
-		const roles = includeTrainers ? [UserRole.COACH] : [UserRole.COACH];
+	async listCoaches(actor: ProfileActor) {
 		const list = await this.userRepo.find({
-			where: roles.map(r => ({ role: r }) as any),
+			where: this.coachScope(actor, [UserRole.COACH]),
 			order: { name: 'ASC' as any },
 		});
 		return list.map(u => ({ id: u.id, name: u.name, email: u.email, role: u.role }));
 	}
 
 	async register(dto: RegisterDto) {
+		// Public endpoint: staff accounts are created by an admin, never self-declared.
+		if (dto.role && dto.role !== UserRole.CLIENT) throw new ForbiddenException('Only client accounts can be registered');
 		const exists = await this.userRepo.findOne({ where: { email: dto.email } });
 		if (exists) throw new ConflictException('Email already registered');
 
@@ -1036,7 +1091,7 @@ export class AuthService {
 			name: dto.name,
 			email: dto.email,
 			password: await bcrypt.hash(dto.password, 12),
-			role: dto.role ?? UserRole.CLIENT,
+			role: UserRole.CLIENT,
 			defaultRestSeconds: dto.defaultRestSeconds ?? 90,
 			activeExercisePlanId: null,
 			status: UserStatus.PENDING, // NEW: account starts pending
@@ -1083,7 +1138,9 @@ export class AuthService {
 			if (matches.length === 1) user = matches[0];
 		}
 
-		if (!user || !(await bcrypt.compare(dto.password, user.password))) throw new UnauthorizedException('Incorrect email or password');
+		// Compare even when there is no such account: an instant answer would reveal which emails exist.
+		const passwordOk = await bcrypt.compare(dto.password, user?.password || ABSENT_USER_HASH);
+		if (!user || !passwordOk) throw new UnauthorizedException('Incorrect email or password');
 
 		if (user.status !== UserStatus.ACTIVE) {
 			throw new UnauthorizedException(user.status === UserStatus.PENDING ? 'Your account is pending approval.' : 'Your account is suspended.');
@@ -1234,16 +1291,21 @@ export class AuthService {
 
 	async forgotPassword(dto: ForgotPasswordDto) {
 		const user = await this.userRepo.findOne({ where: { email: dto.email } });
-		if (!user) return { message: 'If the account exists, an OTP has been generated.' };
+		// One answer for every address, so this form cannot be used to find out who has an account.
+		const answer = { message: 'If the account exists, an OTP has been sent. Please check your email.' };
+		if (!user) return answer;
 
 		const otp = Math.floor(100000 + Math.random() * 900000).toString();
 		user.resetPasswordToken = otp;
 		user.resetPasswordExpires = new Date(Date.now() + 10 * 60 * 1000);
 		await this.userRepo.save(user);
 
-		await this.emailService.sendPasswordResetOtp(user.email, user.name, otp);
+		// Not awaited: waiting for the mail server would make real accounts answer slower.
+		void Promise.resolve(this.emailService.sendPasswordResetOtp(user.email, user.name, otp)).catch(error =>
+			new Logger(AuthService.name).error(`Password reset email failed: ${error?.message || error}`),
+		);
 
-		return { message: 'OTP generated. Please check your email.' };
+		return answer;
 	}
 
 	async resetPassword(dto: ResetPasswordDto) {
@@ -1263,13 +1325,14 @@ export class AuthService {
 		return { message: 'Password reset successfully' };
 	}
 
-	async getUserById(userId: string) {
+	async getUserById(userId: string, actor: ProfileActor) {
 		const user = await this.userRepo.findOne({
 			where: { id: userId },
 			relations: ['coach'],
 		});
 
 		if (!user) throw new NotFoundException('User not found');
+		if (!this.canEditProfile(user, actor)) throw new ForbiddenException('Cannot view this user');
 
 		return this.serialize(user);
 	}
@@ -1362,12 +1425,9 @@ export class AuthService {
 		return this.serialize(user);
 	}
 
-	async getCoachesForSelect() {
+	async getCoachesForSelect(actor: ProfileActor) {
 		const coaches = await this.userRepo.find({
-			where: {
-				role: In([UserRole.COACH, UserRole.ADMIN]),
-				status: UserStatus.ACTIVE,
-			},
+			where: this.coachScope(actor, [UserRole.COACH, UserRole.ADMIN]).map(scope => ({ ...scope, status: UserStatus.ACTIVE })),
 			select: ['id', 'name', 'email', 'role'],
 			order: { name: 'ASC' },
 		});

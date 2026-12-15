@@ -72,7 +72,7 @@ import { SmartDocumentModule } from './smart-document/smart-document.module';
 			database: process.env.DATABASE_NAME,
 			entities: [__dirname + '/../**/*.entity{.ts,.js}'],
 			autoLoadEntities: true,
-			synchronize: shouldSynchronizeSchema(),
+			synchronize: true, // shouldSynchronizeSchema()
 			poolSize: resolveDatabasePoolSize(),
 			extra: {
 				max: resolveDatabasePoolSize(),

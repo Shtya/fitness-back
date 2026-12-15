@@ -4,27 +4,28 @@ import { JwtAuthGuard } from 'src/auth/guard/jwt-auth.guard';
 import { RolesGuard } from 'src/auth/guard/roles.guard';
 import { Roles } from 'src/auth/decorators/roles.decorator';
 import { UserRole } from 'entities/global.entity';
+import { PersonAccessGuard } from 'src/auth/guard/person-access.guard';
 
 @Controller('stats')
-@UseGuards(JwtAuthGuard, RolesGuard)
+@UseGuards(JwtAuthGuard, RolesGuard, PersonAccessGuard)
 export class StatsController {
   constructor(private readonly statsService: StatsService) {}
 
-  /* ==================== SYSTEM OVERVIEW STATS ==================== */
+  /* ==================== SYSTEM OVERVIEW STATS (all organizations) ==================== */
   @Get('system/overview')
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.SUPER_ADMIN)
   async getSystemOverview() {
     return this.statsService.getSystemOverview();
   }
 
   @Get('system/detailed')
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.SUPER_ADMIN)
   async getSystemDetailedStats(@Query('timeframe') timeframe: string = '30d') {
     return this.statsService.getSystemDetailedStats(timeframe);
   }
 
   @Get('system/activity-trends')
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.SUPER_ADMIN)
   async getSystemActivityTrends(@Query('days') days: number = 30) {
     return this.statsService.getSystemActivityTrends(days);
   }

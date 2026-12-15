@@ -9,6 +9,7 @@ import { UserRole } from 'entities/global.entity';
 import { imageUploadOptions, videoUploadOptions } from './upload.config';
 import { ExercisesService } from './exercises.service';
 import { mixedUploadOptions, mixedUploadOptionsWorkouts } from './mixed-upload.config';
+import { PersonAccessGuard } from '../auth/guard/person-access.guard';
 
 function toIntOrUndef(v: any) {
   if (v === undefined || v === null || v === '') return undefined;
@@ -102,16 +103,20 @@ export class PlanExercisesController {
   }
 
   @Get('user-videos/:userId')
+  @UseGuards(PersonAccessGuard)
   async getUserVideos(@Param('userId') userId: string) {
     return await this.svc.getUserExerciseVideos(userId);
   }
 
   @Get('coach-videos/:coachId')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.COACH)
+  @UseGuards(PersonAccessGuard)
   async getCoachVideos(@Param('coachId') coachId: string, @Query('status') status?: string) {
     return await this.svc.getVideosForCoach(coachId, status);
   }
 
   @Put('video-feedback/:videoId')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.COACH)
   async updateVideoFeedback(@Param('videoId') videoId: string, @Body() body: { coachId: string; status: string; coachFeedback: string }) {
     return await this.svc.updateVideoFeedback(videoId, body.coachId, body);
   }

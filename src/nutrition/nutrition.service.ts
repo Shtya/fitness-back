@@ -794,12 +794,15 @@ export class NutritionService implements OnModuleInit {
       const user = await userRepo.findOne({ where: { id: userId } });
       if (!user) throw new NotFoundException('User not found');
 
+      // Two quick taps must not each create a log for the same meal.
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`meal-log:${userId}`]);
+
       let existing = await mealLogRepo.findOne({
         where: {
           user: { id: userId } as any,
           planId: logDto.planId,
           day: logDto.day,
-          mealIndex: logDto.mealIndex,
+          mealIndex: logDto.mealIndex ?? IsNull(),
           eatenAt: Between(startOfDay, endOfDay),
         } as any,
         relations: ['items', 'extraFoods', 'supplementsTaken'],
@@ -813,9 +816,10 @@ export class NutritionService implements OnModuleInit {
         existing.mealTitle = logDto.mealTitle ?? existing.mealTitle;
         await mealLogRepo.save(existing);
 
-        // ✅ safer: replace items بالكامل (avoids name collision bugs)
-        await mealLogItemRepo.delete({ mealLog: { id: existing.id } as any });
-        if (logDto.items?.length) {
+        // Older app versions send only the item that was tapped: replace what was sent, keep the rest.
+        const sentItems = [...new Set((logDto.items ?? []).map((i) => i.name))];
+        if (sentItems.length) {
+          await mealLogItemRepo.delete({ mealLog: { id: existing.id } as any, name: In(sentItems) });
           await mealLogItemRepo.save(
             logDto.items.map((i) =>
               mealLogItemRepo.create({
@@ -828,8 +832,8 @@ export class NutritionService implements OnModuleInit {
           );
         }
 
-        await extraFoodRepo.delete({ mealLog: { id: existing.id } as any });
         if (logDto.extraFoods?.length) {
+          await extraFoodRepo.delete({ mealLog: { id: existing.id } as any });
           await extraFoodRepo.save(
             logDto.extraFoods.map((e) =>
               extraFoodRepo.create({
@@ -845,8 +849,9 @@ export class NutritionService implements OnModuleInit {
           );
         }
 
-        await supplementLogRepo.delete({ mealLog: { id: existing.id } as any });
-        if (logDto.supplementsTaken?.length) {
+        const sentSupplements = [...new Set((logDto.supplementsTaken ?? []).map((s) => s.name))];
+        if (sentSupplements.length) {
+          await supplementLogRepo.delete({ mealLog: { id: existing.id } as any, name: In(sentSupplements) });
           await supplementLogRepo.save(
             logDto.supplementsTaken.map((s) =>
               supplementLogRepo.create({

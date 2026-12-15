@@ -19,7 +19,9 @@ import {
   TenantLicenseAttempt,
   TenantStatus,
 } from 'entities/tenant.entity';
+import { mergeBrandingSettings } from './branding-settings';
 import {
+  anonymousBrandingPayload,
   DEFAULT_BRANDING,
   generateLicenseKey,
   hashLicenseKey,
@@ -30,6 +32,8 @@ import {
 import { CreateTenantDto, UpdateTenantBrandingDto } from './dto/tenant.dto';
 
 const DISCOVERY_TTL = '15m';
+/** Matches no row; keeps the number of queries the same when there is nothing to look up. */
+const NO_TENANT = '00000000-0000-0000-0000-000000000000';
 const ASSET_TYPES = [
   'logoLight',
   'logoDark',
@@ -37,11 +41,13 @@ const ASSET_TYPES = [
   'splashLogo',
   'loginBackground',
   'placeholderImage',
+  'headerImage',
 ] as const;
 
 export type BrandingAssetType = (typeof ASSET_TYPES)[number];
 
-const ASSET_FIELD: Record<BrandingAssetType, keyof TenantBranding> = {
+/** `headerImage` has no column of its own; it lives in `settings.images.header`. */
+const ASSET_FIELD: Record<Exclude<BrandingAssetType, 'headerImage'>, keyof TenantBranding> = {
   logoLight: 'logoLightUrl',
   logoDark: 'logoDarkUrl',
   icon: 'iconUrl',
@@ -230,43 +236,79 @@ export class TenantService implements OnModuleInit {
     };
   }
 
+  /**
+   * First step of signing in: which brand should the password screen wear?
+   *
+   * Registered, unregistered and suspended addresses all get the same status, the same
+   * fields and the same number of queries; an address we cannot place gets the platform
+   * look. The answer carries no organization id, token, client data or account status.
+   */
   async discoverByEmail(email: string) {
-    const normalized = String(email || '').trim().toLowerCase();
-    // Anti-enumeration: always return a soft shape; only include real tenant when found.
-    const user = await this.userRepo.findOne({ where: { email: normalized } as any });
-    if (!user?.tenantId) {
-      return {
-        ok: true,
-        found: false,
-        message: 'If an account exists, organization details will appear after verification.',
-      };
-    }
+    const typed = String(email || '').trim();
+    const platform = await this.ensureDefaultTenant();
 
-    const tenant = await this.tenantRepo.findOne({ where: { id: user.tenantId } });
-    if (!tenant || tenant.status === TenantStatus.SUSPENDED) {
-      return {
-        ok: true,
-        found: false,
-        message: 'If an account exists, organization details will appear after verification.',
-      };
-    }
+    // Same matching as login: ignore case and stray spaces, and never guess between two
+    // accounts that differ only by case.
+    const matches = await this.userRepo
+      .createQueryBuilder('user')
+      .where('LOWER(TRIM(user.email)) = LOWER(:email)', { email: typed })
+      .take(2)
+      .getMany();
+    const user = matches.find((u) => u.email === typed) ?? (matches.length === 1 ? matches[0] : null);
 
-    const brandingRow = await this.brandingRepo.findOne({ where: { tenantId: tenant.id } });
-    const branding = mergeBranding(brandingRow);
-    const discoveryToken = this.jwt.sign(
-      { typ: 'tenant_discovery', tenantId: tenant.id, email: normalized },
-      {
-        secret: this.cfg.get<string>('JWT_SECRET')!,
-        expiresIn: DISCOVERY_TTL,
-      },
+    const tenant = await this.findTenantOfUser(user);
+    const visible = tenant && tenant.status !== TenantStatus.SUSPENDED ? tenant : platform;
+    const row = await this.brandingRepo.findOne({ where: { tenantId: visible.id } });
+
+    // `found` is always true. App version 1.0.0 stops at the email screen when it is false.
+    return { ok: true, found: true, ...anonymousBrandingPayload(mergeBranding(row)) };
+  }
+
+  /**
+   * The organization a person belongs to. A client created since the last server start has no
+   * tenantId yet (it is backfilled at boot), so fall back to the admin who owns the account.
+   */
+  private async findTenantOfUser(user: User | null): Promise<Tenant | null> {
+    const byId = await this.tenantRepo.findOne({ where: { id: user?.tenantId || NO_TENANT } });
+    if (byId) return byId;
+    const ownerUserId = user?.role === UserRole.ADMIN ? user.id : user?.adminId;
+    return this.tenantRepo.findOne({ where: { ownerUserId: ownerUserId || NO_TENANT } });
+  }
+
+  /** The only organization this person may read or edit. Never taken from the request. */
+  private async brandingTenantFor(user: User): Promise<Tenant> {
+    if (user.role === UserRole.SUPER_ADMIN) return this.ensureDefaultTenant();
+    return (await this.findTenantOfUser(user)) ?? this.ensureDefaultTenant();
+  }
+
+  /** Same, for changes: an admin without an organization must not edit the platform's. */
+  private async editableTenantFor(user: User): Promise<Tenant> {
+    if (!this.canManageBranding(user)) throw new ForbiddenException('Insufficient permissions');
+    if (user.role === UserRole.SUPER_ADMIN) return this.ensureDefaultTenant();
+    const tenant = await this.findTenantOfUser(user);
+    if (!tenant) throw new BadRequestException('User has no tenant');
+    return tenant;
+  }
+
+  private async editableRow(tenantId: string): Promise<TenantBranding> {
+    const row = await this.brandingRepo.findOne({ where: { tenantId } });
+    return row ?? (this.brandingRepo.create({ tenantId, ...DEFAULT_BRANDING } as any) as unknown as TenantBranding);
+  }
+
+  /** The version only ever goes up, so a phone holding an older copy always notices. */
+  private async saveBranding(user: User, tenant: Tenant, row: TenantBranding, action: string, before: unknown) {
+    row.brandingVersion = Number(row.brandingVersion || 1) + 1;
+    const saved = await this.brandingRepo.save(row);
+    await this.auditRepo.save(
+      this.auditRepo.create({
+        tenantId: tenant.id,
+        actorUserId: user.id,
+        action,
+        beforeJson: before as any,
+        afterJson: saved as any,
+      }),
     );
-
-    return {
-      ok: true,
-      found: true,
-      discoveryToken,
-      ...publicBrandingPayload(branding, tenant),
-    };
+    return publicBrandingPayload(mergeBranding(saved), tenant);
   }
 
   async discoverByLicense(licenseKey: string, ip?: string) {
@@ -346,19 +388,9 @@ export class TenantService implements OnModuleInit {
   }
 
   async getBrandingForUser(user: User) {
-    const tenantId =
-      user.role === UserRole.SUPER_ADMIN
-        ? (await this.ensureDefaultTenant()).id
-        : user.tenantId;
-    if (!tenantId) {
-      const defaults = mergeBranding(null);
-      const fallback = await this.ensureDefaultTenant();
-      return publicBrandingPayload(defaults, fallback);
-    }
-    const tenant = await this.tenantRepo.findOne({ where: { id: tenantId } });
-    if (!tenant) throw new NotFoundException('Tenant not found');
-    const brandingRow = await this.brandingRepo.findOne({ where: { tenantId } });
-    return publicBrandingPayload(mergeBranding(brandingRow), tenant);
+    const tenant = await this.brandingTenantFor(user);
+    const row = await this.brandingRepo.findOne({ where: { tenantId: tenant.id } });
+    return publicBrandingPayload(mergeBranding(row), tenant);
   }
 
   async getDefaults() {
@@ -366,100 +398,54 @@ export class TenantService implements OnModuleInit {
   }
 
   async updateBranding(user: User, dto: UpdateTenantBrandingDto) {
-    if (!this.canManageBranding(user)) throw new ForbiddenException('Insufficient permissions');
-    const tenantId = user.role === UserRole.SUPER_ADMIN ? user.tenantId || (await this.ensureDefaultTenant()).id : user.tenantId;
-    if (!tenantId) throw new BadRequestException('User has no tenant');
-
-    let row = await this.brandingRepo.findOne({ where: { tenantId } });
-    if (!row) {
-      row = this.brandingRepo.create({ tenantId, ...DEFAULT_BRANDING }) as TenantBranding;
-    }
+    const tenant = await this.editableTenantFor(user);
+    const row = await this.editableRow(tenant.id);
     const before = { ...row };
 
-    for (const [k, v] of Object.entries(dto)) {
-      if (v !== undefined) (row as any)[k] = v;
+    const { settings, ...fields } = dto;
+    for (const [k, v] of Object.entries(fields)) {
+      if (v === undefined) continue;
+      // Clearing a field goes back to its default (several columns are NOT NULL).
+      (row as any)[k] = v === null ? (DEFAULT_BRANDING as any)[k] ?? null : v;
     }
-    row.brandingVersion = Number(row.brandingVersion || 1) + 1;
-    const saved = await this.brandingRepo.save(row);
-
-    await this.auditRepo.save(
-      this.auditRepo.create({
-        tenantId,
-        actorUserId: user.id,
-        action: 'branding.update',
-        beforeJson: before as any,
-        afterJson: saved as any,
-      }),
-    );
-
-    const tenant = await this.tenantRepo.findOne({ where: { id: tenantId } });
-    return publicBrandingPayload(mergeBranding(saved), tenant!);
+    row.tenantId = tenant.id; // whatever the body said
+    if (settings) row.settings = mergeBrandingSettings(row.settings, settings) as any;
+    return this.saveBranding(user, tenant, row, 'branding.update', before);
   }
 
   async resetBranding(user: User) {
-    if (!this.canManageBranding(user)) throw new ForbiddenException('Insufficient permissions');
-    const tenantId = user.tenantId || (await this.ensureDefaultTenant()).id;
-    let row = await this.brandingRepo.findOne({ where: { tenantId } });
-    const before = row ? { ...row } : null;
-    if (!row) {
-      row = this.brandingRepo.create({ tenantId }) as TenantBranding;
-    }
-    Object.assign(row, DEFAULT_BRANDING);
-    row.tenantId = tenantId;
-    row.brandingVersion = Number(row.brandingVersion || 1) + 1;
-    const saved = await this.brandingRepo.save(row);
-    await this.auditRepo.save(
-      this.auditRepo.create({
-        tenantId,
-        actorUserId: user.id,
-        action: 'branding.reset',
-        beforeJson: before as any,
-        afterJson: saved as any,
-      }),
-    );
-    const tenant = await this.tenantRepo.findOne({ where: { id: tenantId } });
-    return publicBrandingPayload(mergeBranding(saved), tenant!);
+    const tenant = await this.editableTenantFor(user);
+    const row = await this.editableRow(tenant.id);
+    const before = { ...row };
+    const { brandingVersion: _keepCounting, ...defaults } = DEFAULT_BRANDING;
+    Object.assign(row, defaults, { settings: {} });
+    return this.saveBranding(user, tenant, row, 'branding.reset', before);
   }
 
-  async setAssetUrl(user: User, assetType: string, url: string) {
-    if (!this.canManageBranding(user)) throw new ForbiddenException('Insufficient permissions');
+  assertAssetType(assetType: string): asserts assetType is BrandingAssetType {
     if (!ASSET_TYPES.includes(assetType as BrandingAssetType)) {
       throw new BadRequestException(`Invalid asset type. Allowed: ${ASSET_TYPES.join(', ')}`);
     }
-    const tenantId = user.tenantId || (await this.ensureDefaultTenant()).id;
-    let row = await this.brandingRepo.findOne({ where: { tenantId } });
-    if (!row) row = this.brandingRepo.create({ tenantId, ...DEFAULT_BRANDING }) as TenantBranding;
-    const field = ASSET_FIELD[assetType as BrandingAssetType];
-    (row as any)[field] = url;
-    row.brandingVersion = Number(row.brandingVersion || 1) + 1;
-    const saved = await this.brandingRepo.save(row);
-    await this.auditRepo.save(
-      this.auditRepo.create({
-        tenantId,
-        actorUserId: user.id,
-        action: `branding.asset.${assetType}`,
-        beforeJson: null,
-        afterJson: { [field]: url },
-      }),
-    );
-    const tenant = await this.tenantRepo.findOne({ where: { id: tenantId } });
-    return publicBrandingPayload(mergeBranding(saved), tenant!);
   }
 
-  async clearAsset(user: User, assetType: string) {
-    if (!this.canManageBranding(user)) throw new ForbiddenException('Insufficient permissions');
-    if (!ASSET_TYPES.includes(assetType as BrandingAssetType)) {
-      throw new BadRequestException(`Invalid asset type. Allowed: ${ASSET_TYPES.join(', ')}`);
+  setAssetUrl(user: User, assetType: string, url: string) {
+    return this.changeAsset(user, assetType, url);
+  }
+
+  clearAsset(user: User, assetType: string) {
+    return this.changeAsset(user, assetType, null);
+  }
+
+  private async changeAsset(user: User, assetType: string, url: string | null) {
+    const tenant = await this.editableTenantFor(user);
+    this.assertAssetType(assetType);
+    const row = await this.editableRow(tenant.id);
+    if (assetType === 'headerImage') {
+      row.settings = { ...mergeBrandingSettings(row.settings, {}), images: { header: url } };
+    } else {
+      (row as any)[ASSET_FIELD[assetType]] = url;
     }
-    const tenantId = user.tenantId || (await this.ensureDefaultTenant()).id;
-    let row = await this.brandingRepo.findOne({ where: { tenantId } });
-    if (!row) return this.getBrandingForUser(user);
-    const field = ASSET_FIELD[assetType as BrandingAssetType];
-    (row as any)[field] = null;
-    row.brandingVersion = Number(row.brandingVersion || 1) + 1;
-    const saved = await this.brandingRepo.save(row);
-    const tenant = await this.tenantRepo.findOne({ where: { id: tenantId } });
-    return publicBrandingPayload(mergeBranding(saved), tenant!);
+    return this.saveBranding(user, tenant, row, `branding.asset.${assetType}`, null);
   }
 
   async createTenant(actor: User, dto: CreateTenantDto) {

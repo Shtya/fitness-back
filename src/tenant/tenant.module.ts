@@ -9,6 +9,7 @@ import {
   TenantBrandingAudit,
   TenantLicenseAttempt,
 } from 'entities/tenant.entity';
+import { DiscoveryRateLimitGuard } from './discovery-rate-limit.guard';
 import { TenantService } from './tenant.service';
 import { TenantController } from './tenant.controller';
 import { PlatformAppearanceController } from './platform-appearance.controller';
@@ -32,7 +33,7 @@ import { PlatformAppearanceService } from './platform-appearance.service';
     }),
   ],
   controllers: [TenantController, PlatformAppearanceController],
-  providers: [TenantService, PlatformAppearanceService],
+  providers: [DiscoveryRateLimitGuard, TenantService, PlatformAppearanceService],
   exports: [TenantService],
 })
 export class TenantModule {}

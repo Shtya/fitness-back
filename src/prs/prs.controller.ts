@@ -4,9 +4,10 @@ import { RolesGuard } from '../auth/guard/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from 'entities/global.entity';
 import { PrsService } from './prs.service';
+import { PersonAccessGuard } from '../auth/guard/person-access.guard';
 
 @Controller('prs')
-@UseGuards(JwtAuthGuard, RolesGuard)
+@UseGuards(JwtAuthGuard, RolesGuard, PersonAccessGuard)
 export class PrsController {
   constructor(private readonly prsService: PrsService) {}
 

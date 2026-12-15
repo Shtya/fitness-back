@@ -4,7 +4,7 @@
 
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, LessThan, MoreThan, MoreThanOrEqual } from 'typeorm';
+import { Repository, LessThan, MoreThan, MoreThanOrEqual, Not } from 'typeorm';
 import { ExerciseRecord, User } from 'entities/global.entity';
 
 @Injectable()
@@ -796,28 +796,27 @@ export class PrsService {
   }
 
   private async checkPersonalRecord(userId: string, exerciseId: string, date: string, bestE1rm: number, maxWeight: number, maxReps: number, workoutSets: any[]) {
-    const currentPR = await this.exerciseRecordRepo.findOne({
-      where: {
-        userId,
-        exerciseId,
-        isPersonalRecord: true,
-      },
+    // Compare with the other days only: the same day is saved again on every change, and measuring it
+    // against its own earlier save used to take the record away.
+    const bestOtherDay = await this.exerciseRecordRepo.findOne({
+      where: { userId, exerciseId, date: Not(date) },
       order: { bestE1rm: 'DESC' },
     });
+    const bestToBeat = Number(bestOtherDay?.bestE1rm) || 0;
 
     let isPersonalRecord = false;
     let prHistory = [];
 
-    if (!currentPR || bestE1rm > currentPR.bestE1rm) {
+    if (bestE1rm > bestToBeat) {
       isPersonalRecord = true;
 
-      if (currentPR) {
+      if (bestOtherDay) {
         await this.exerciseRecordRepo.update({ userId, exerciseId, isPersonalRecord: true }, { isPersonalRecord: false });
       }
 
       // Mark PR sets in current workout
       workoutSets.forEach(set => {
-        if (set.e1rm === bestE1rm) {
+        if (set.done && set.e1rm === bestE1rm) {
           set.isPr = true;
         }
       });
@@ -828,6 +827,7 @@ export class PrsService {
           userId,
           exerciseId,
           isPersonalRecord: false,
+          date: Not(date),
         },
         order: { date: 'DESC' },
         take: 5,
@@ -842,6 +842,9 @@ export class PrsService {
           reps: pr.maxReps,
         })),
       ].slice(0, 10);
+    } else if (bestToBeat > 0) {
+      // This day no longer beats it (a set was corrected or removed), so the record goes back.
+      await this.exerciseRecordRepo.update({ id: bestOtherDay.id }, { isPersonalRecord: true });
     }
 
     return { isPersonalRecord, prHistory };

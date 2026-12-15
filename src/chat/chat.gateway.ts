@@ -4,7 +4,7 @@ import { Server, Socket } from 'socket.io';
 import { Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { User } from 'entities/global.entity';
 import { ChatConversation, ChatMessage, ChatParticipant } from 'entities/global.entity';
 import { ChatPushService } from './chat-push.service';
@@ -86,6 +86,15 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 			for (const room of client.rooms) {
 				if (String(room).startsWith('conversation_')) {
 					client.to(room).emit('user_online', { userId: user.id, online: true });
+				}
+			}
+
+			// Tell the newcomer which of their conversation partners are already here.
+			const conversationIds = participants.map(p => p.conversation?.id).filter(Boolean);
+			if (conversationIds.length) {
+				const others = await this.participantRepo.find({ where: { conversation: { id: In(conversationIds) }, isActive: true }, relations: ['user'] });
+				for (const id of new Set(others.map(p => p.user?.id))) {
+					if (id && id !== user.id && this.connectedUsers.has(id)) client.emit('user_online', { userId: id, online: true });
 				}
 			}
 		} catch (error) {

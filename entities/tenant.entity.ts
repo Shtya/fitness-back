@@ -212,7 +212,7 @@ export class TenantBranding extends CoreEntity {
   @Column({ type: 'int', default: 16 })
   cardRadius!: number;
 
-  @Column({ type: 'varchar', length: 16, default: 'system' })
+  @Column({ type: 'varchar', length: 16, default: 'light' })
   themeMode!: TenantThemeMode;
 
   /** Bumps on every branding update for cache invalidation. */
@@ -221,6 +221,10 @@ export class TenantBranding extends CoreEntity {
 
   @Column({ type: 'jsonb', nullable: true })
   customCssJson!: Record<string, unknown> | null;
+
+  /** White-label v2 options. Always read through `sanitizeBrandingSettings`. */
+  @Column({ type: 'jsonb', default: () => "'{}'::jsonb" })
+  settings!: Record<string, unknown>;
 
   /** Optional link to legacy gym_settings palette key (e.g. "blue"). */
   @Column({ type: 'varchar', length: 40, nullable: true })

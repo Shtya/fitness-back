@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
   Param,
   Patch,
   Post,
@@ -14,15 +15,18 @@ import {
   Req as NestReq,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { diskStorage } from 'multer';
-import { extname, join } from 'path';
-import { existsSync, mkdirSync } from 'fs';
+import { memoryStorage } from 'multer';
+import { randomBytes } from 'crypto';
+import { join } from 'path';
+import { mkdir, writeFile } from 'fs/promises';
 import { JwtAuthGuard } from '../auth/guard/jwt-auth.guard';
 import { RolesGuard } from '../auth/guard/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from 'entities/global.entity';
 import { TenantStatus } from 'entities/tenant.entity';
 import { TenantService } from './tenant.service';
+import { assertBrandingImage, BRANDING_IMAGE_MAX_BYTES } from './branding-image';
+import { DiscoveryRateLimitGuard } from './discovery-rate-limit.guard';
 import {
   CreateTenantDto,
   DiscoverTenantByEmailDto,
@@ -30,30 +34,22 @@ import {
   UpdateTenantBrandingDto,
 } from './dto/tenant.dto';
 
-function brandingUploadDir() {
-  const dir = join(process.cwd(), 'uploads', 'branding');
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
 /** Avoid Express.Multer.File — breaks with @types/express v5 when Multer types aren't merged. */
-type BrandingUploadFile = {
-  filename: string;
-  originalname: string;
-  mimetype: string;
-  size: number;
-};
+type BrandingUploadFile = { buffer: Buffer; size: number };
 
 @Controller()
 export class TenantController {
   constructor(private readonly tenants: TenantService) {}
 
   // ── Public discovery ──────────────────────────────────────────────
+  @UseGuards(DiscoveryRateLimitGuard)
+  @HttpCode(200)
   @Post('auth/discover-tenant')
   discoverByEmail(@Body() dto: DiscoverTenantByEmailDto) {
     return this.tenants.discoverByEmail(dto.email);
   }
 
+  @UseGuards(DiscoveryRateLimitGuard)
   @Post('auth/discover-tenant-by-license')
   discoverByLicense(@Body() dto: DiscoverTenantByLicenseDto, @Req() req: any) {
     const ip = req.headers['x-forwarded-for'] || req.ip;
@@ -95,29 +91,20 @@ export class TenantController {
   @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
   @Post('tenant/branding/assets')
   @UseInterceptors(
-    FileInterceptor('file', {
-      storage: diskStorage({
-        destination: (_req, _file, cb) => cb(null, brandingUploadDir()),
-        filename: (_req, file, cb) => {
-          const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-          cb(null, `${unique}${extname(file.originalname).toLowerCase()}`);
-        },
-      }),
-      limits: { fileSize: 3 * 1024 * 1024 },
-      fileFilter: (_req, file, cb) => {
-        const ok = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(file.mimetype);
-        cb(ok ? null : new Error('Only image uploads allowed'), ok);
-      },
-    }),
+    FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: BRANDING_IMAGE_MAX_BYTES, files: 1 } }),
   )
   async uploadAsset(
     @Req() req: any,
     @UploadedFile() file: BrandingUploadFile,
     @Body('assetType') assetType: string,
   ) {
-    if (!file) throw new Error('File required');
-    const url = `/uploads/branding/${file.filename}`;
-    return this.tenants.setAssetUrl(req.user, assetType, url);
+    this.tenants.assertAssetType(assetType);
+    const ext = assertBrandingImage(file);
+    const dir = join(process.cwd(), 'uploads', 'branding');
+    await mkdir(dir, { recursive: true });
+    const name = `${Date.now()}-${randomBytes(8).toString('hex')}.${ext}`;
+    await writeFile(join(dir, name), file.buffer);
+    return this.tenants.setAssetUrl(req.user, assetType, `/uploads/branding/${name}`);
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)

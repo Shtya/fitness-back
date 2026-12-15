@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsArray, IsBoolean, ValidateNested, IsNumber, Min, Max, IsDateString, IsIn } from 'class-validator';
+import { IsString, IsOptional, IsArray, IsBoolean, ValidateNested, IsNumber, Min, Max, IsDateString, IsIn, ValidateIf } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class MealLogItemDto {
@@ -76,8 +76,10 @@ export class LogMealDto {
 	@IsString()
 	day!: string;
 
+	/** null: the supplements of the whole day. */
+	@ValidateIf((_, value) => value !== null)
 	@IsNumber()
-	mealIndex!: number;
+	mealIndex!: number | null;
 
 	@IsDateString()
 	eatenAt!: string;
