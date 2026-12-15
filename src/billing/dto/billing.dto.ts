@@ -3,6 +3,7 @@ import { Type } from 'class-transformer';
 import {
 	ArrayMaxSize,
 	IsArray,
+	IsBoolean,
 	IsIn,
 	IsInt,
 	IsNumber,
@@ -97,6 +98,10 @@ export class CreatePlanDto {
 	@IsString({ each: true })
 	@MaxLength(200, { each: true })
 	features?: string[];
+
+	@IsOptional()
+	@IsBoolean()
+	isPopular?: boolean;
 }
 
 export class UpdatePlanDto extends PartialType(CreatePlanDto) {}

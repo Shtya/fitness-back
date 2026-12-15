@@ -4,7 +4,7 @@ import {
 	NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Brackets, DataSource, In, Not, Repository, SelectQueryBuilder } from 'typeorm';
+import { Brackets, DataSource, In, IsNull, Not, Repository, SelectQueryBuilder } from 'typeorm';
 import {
 	BillingInvoice,
 	BillingPlan,
@@ -38,6 +38,17 @@ import { CreatePlanDto, RecordPaymentDto, UpdatePlanDto } from './dto/billing.dt
 
 /** Fields a generic PATCH must never move (ownership / identity). */
 const LOCKED_FIELDS = ['id', 'userId', 'adminId', 'created_at', 'updated_at', 'deleted_at'];
+const BASE_AR = ['برنامج تمارين مخصص ليك', 'نظام غذائي على مقاسك', 'متابعة أسبوعية وتقرير تقدم', 'متابعة على واتساب'];
+const BASE_EN = ['Personal workout program', 'Nutrition plan made for you', 'Weekly check-in and progress report', 'WhatsApp follow-up'];
+
+/** The packages a new gym starts with; the admin edits names, prices and features. */
+const STARTER_PLANS = [
+	{ months: 1, price: 1500, ar: 'باقة شهر', en: '1 Month', descAr: 'بداية مثالية تجرب فيها النظام', descEn: 'A good start to try the program', featuresAr: BASE_AR, featuresEn: BASE_EN },
+	{ months: 3, price: 3900, popular: true, ar: 'باقة ٣ شهور', en: '3 Months', descAr: 'الأكثر طلباً لنتيجة واضحة', descEn: 'Most chosen for visible results', featuresAr: [...BASE_AR, 'تعديل الخطة كل شهر'], featuresEn: [...BASE_EN, 'Plan updated every month'] },
+	{ months: 6, price: 7200, ar: 'باقة ٦ شهور', en: '6 Months', descAr: 'تغيير حقيقي في الشكل والعادات', descEn: 'Real change in shape and habits', featuresAr: [...BASE_AR, 'تعديل الخطة كل شهر', 'مكالمة متابعة شهرية'], featuresEn: [...BASE_EN, 'Plan updated every month', 'Monthly follow-up call'] },
+	{ months: 12, price: 13200, ar: 'باقة سنة', en: '12 Months', descAr: 'أفضل سعر لالتزام طويل', descEn: 'Best price for a long commitment', featuresAr: [...BASE_AR, 'تعديل الخطة كل شهر', 'مكالمة متابعة شهرية', 'أولوية في الرد'], featuresEn: [...BASE_EN, 'Plan updated every month', 'Monthly follow-up call', 'Priority replies'] },
+];
+
 const PAID_DAY = 'COALESCE(payment.paidAt, CAST(payment.created_at AS date))';
 
 function safePatch(dto: any) {
@@ -155,6 +166,7 @@ export class BillingService {
 			intervalCount: plan.intervalCount ?? 1,
 			durationDays: plan.durationDays ?? null,
 			features: plan.features ?? [],
+			isPopular: Boolean(plan.isPopular),
 			status: plan.status,
 			activeClients,
 			created_at: plan.created_at,
@@ -170,6 +182,7 @@ export class BillingService {
 		if (dto.durationDays !== undefined) out.durationDays = dto.durationDays ?? null;
 		if (dto.description !== undefined) out.description = dto.description?.trim() || null;
 		if (dto.features !== undefined) out.features = (dto.features || []).map((f) => f.trim()).filter(Boolean);
+		if (dto.isPopular !== undefined) out.isPopular = Boolean(dto.isPopular);
 		return out;
 	}
 
@@ -186,7 +199,12 @@ export class BillingService {
 
 	private async savePlan(plan: BillingPlan) {
 		try {
-			return await this.planRepo.save(plan);
+			const saved = await this.planRepo.save(plan);
+			// Only one package is marked “most popular” at a time.
+			if (saved.isPopular) {
+				await this.planRepo.update({ adminId: saved.adminId ? saved.adminId : IsNull(), id: Not(saved.id), isPopular: true }, { isPopular: false });
+			}
+			return saved;
 		} catch (e: any) {
 			if (e?.code === '23505') throw new BadRequestException('A package with this name already exists');
 			throw e;
@@ -244,10 +262,38 @@ export class BillingService {
 		return this.planView(await this.findPlanForActor(id, actor));
 	}
 
+	/**
+	 * A gym that never had a package starts with four it can edit, so the price list is usable on day one.
+	 * Runs once: any package row (even an archived one) means the admin has already set things up.
+	 */
+	private async seedStarterPlans(owner: string, lang?: string) {
+		if (await this.planRepo.count({ where: { adminId: owner }, withDeleted: true })) return;
+		const plans = STARTER_PLANS.map((p) => this.planRepo.create({
+			adminId: owner,
+			name: lang === 'en' ? p.en : p.ar,
+			description: lang === 'en' ? p.descEn : p.descAr,
+			features: lang === 'en' ? p.featuresEn : p.featuresAr,
+			price: p.price.toFixed(2),
+			currency: 'EGP',
+			interval: 'monthly' as BillingPlan['interval'],
+			intervalCount: p.months,
+			durationDays: null,
+			isPopular: Boolean(p.popular),
+			status: BillingPlanStatus.ACTIVE,
+		}));
+		try {
+			await this.planRepo.save(plans);
+		} catch (e: any) {
+			// Two first visits at once: the other request already added them.
+			if (e?.code !== '23505') throw e;
+		}
+	}
+
 	async getPlans(query: any, actor: BillingActor) {
 		const { take, skip, page, limit } = this.paginate(query.page, query.limit ?? 100);
 		const owner = planOwnerFor(actor);
 		if (owner === null) return { items: [], meta: { total: 0, page, limit, totalPages: 0 } };
+		if (actor?.role === UserRole.ADMIN) await this.seedStarterPlans(owner as string, query.lang);
 
 		const qb = this.planRepo.createQueryBuilder('plan')
 			.orderBy('plan.price', 'ASC')
