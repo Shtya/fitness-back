@@ -36,7 +36,6 @@ export const AI_FEATURE_IDS = [
 	'studio.content',
 	'studio.image',
 	'ai-reading',
-	'projectmind.chat',
 	'learn.english',
 ] as const;
 
@@ -66,7 +65,6 @@ export const AI_PAGES = [
 	{ id: 'email-memo', href: '/dashboard/email-memo' },
 	{ id: 'studio', href: '/dashboard/ai-content-studio' },
 	{ id: 'ai-reading', href: '/dashboard/ai-reading' },
-	{ id: 'projectmind', href: '/dashboard/projectmind' },
 ] as const;
 
 export const AI_FEATURES: AiFeatureSpec[] = [
@@ -83,7 +81,6 @@ export const AI_FEATURES: AiFeatureSpec[] = [
 	{ id: 'studio.content', name: 'Studio content', type: 'text', defaultModelKey: 'gemini-2.5-flash', page: 'studio' },
 	{ id: 'studio.image', name: 'Studio image', type: 'image', defaultModelKey: 'gemini-2.5-flash-image', page: 'studio' },
 	{ id: 'ai-reading', name: 'AI Reading', type: 'text', defaultModelKey: 'gpt-oss:20b', page: 'ai-reading' },
-	{ id: 'projectmind.chat', name: 'ProjectMind', type: 'text', defaultModelKey: 'gemini-2.5-flash', page: 'projectmind' },
 	{ id: 'learn.english', name: 'Learn: English days', type: 'text', defaultModelKey: 'auto', page: 'whatsapp' },
 ];
 
@@ -189,7 +186,7 @@ export const SEEDED_MODELS: SeedAiModel[] = [
 		isDefault: false,
 		tier: 'custom',
 		costTier: 'FREE_TIER',
-		usedBy: ['studio.topic', 'studio.content', 'ai-reading', 'projectmind.chat'],
+		usedBy: ['studio.topic', 'studio.content', 'ai-reading'],
 	}),
 	seed({
 		modelKey: 'gemini-2.5-flash-lite',
