@@ -65,7 +65,7 @@ export class AuthController {
 	@Put('profile')
 	async updateProfileMe(@Req() req: any, @Body() dto: UpdateProfileDto) {
 		const targetUserId = dto.id || req.user?.id;
-		return this.authService.updateProfile(targetUserId, dto);
+		return this.authService.updateProfile(targetUserId, dto, req.user);
 	}
 
 	@Post('admin/users/:id/credentials')
@@ -107,31 +107,16 @@ export class AuthController {
 	}
 
 
-	@Put('profile/:id')
-	@UseGuards(JwtAuthGuard)
-	async updateProfiles(@Param('id') id: string, @Body() dto: any) {
-		return this.authService.updateUserProfile(id, dto);
-	}
-
-
-
 	@Get('profile/:id')
 	@UseGuards(JwtAuthGuard)
 	async getProfile(@Param('id') id: string, @Req() req: any) {
-		// Users can only view their own profile unless they're admin/coach
-		const actor = req.user as { id: string; role: UserRole };
- 
-		return this.authService.getUserProfile(id);
+		return this.authService.getUserProfile(id, req.user);
 	}
 
 	@Put('profile/:id')
 	@UseGuards(JwtAuthGuard)
 	async updateProfile(@Param('id') id: string, @Body() dto: any, @Req() req: any) {
-		const actor = req.user as { id: string; role: UserRole };
-		if (actor.id !== id && actor.role !== UserRole.ADMIN) {
-			throw new ForbiddenException('Cannot edit other profiles');
-		}
-		return this.authService.updateUserProfile(id, dto);
+		return this.authService.updateUserProfile(id, dto, req.user);
 	}
 
 
@@ -173,8 +158,8 @@ export class AuthController {
 	@Delete('user/:id')
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
-	async deleteUser(@Param('id') id: string) {
-		return this.authService.deleteUser(id);
+	async deleteUser(@Param('id') id: string, @Req() req: any) {
+		return this.authService.deleteManagedUser(id, req.user);
 	}
 
 	/* ---------------------- Super Admin utilities ---------------------- */
@@ -193,9 +178,9 @@ export class AuthController {
 	@Put('status/:id')
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
-	setStatus(@Param('id') id: string, @Body('status') status: UserStatus) {
+	setStatus(@Param('id') id: string, @Body('status') status: UserStatus, @Req() req: any) {
 		if (!Object.values(UserStatus).includes(status)) throw new BadRequestException('Invalid status');
-		return this.authService.setStatus(id, status);
+		return this.authService.setStatus(id, status, req.user);
 	}
 
 	@Put('admin/users/:id/workout-edit-toggle')
@@ -233,9 +218,9 @@ export class AuthController {
 	@Post('coach/assign')
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
-	assignCoach(@Body('userId') userId: string, @Body('coachId') coachId: string) {
+	assignCoach(@Body('userId') userId: string, @Body('coachId') coachId: string, @Req() req: any) {
 		if (!userId || !coachId) throw new BadRequestException('userId and coachId are required');
-		return this.authService.assignCoach(userId, coachId);
+		return this.authService.assignCoach(userId, coachId, req.user);
 	}
 
 	@UseGuards(JwtAuthGuard, RolesGuard)

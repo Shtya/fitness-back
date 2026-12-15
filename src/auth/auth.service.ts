@@ -14,6 +14,8 @@ import { isUUID } from 'class-validator';
 import { FoodSuggestion, MealPlan } from '../../entities/meal_plans.entity';
 import { PageAccessService } from '../page-access/page-access.service';
 
+type ProfileActor = { id: string; role: UserRole; adminId?: string | null; coachId?: string | null };
+
 @Injectable()
 export class AuthService {
 	constructor(
@@ -64,13 +66,18 @@ export class AuthService {
 		return { items, total, page, totalPages: Math.ceil(total / limit) };
 	}
 
-	async getUserProfile(userId: string) {
+	async getUserProfile(userId: string, actor: ProfileActor) {
 		const user = await this.userRepo.findOne({
 			where: { id: userId },
 			relations: ['coach', 'activeExercisePlan', 'activeMealPlan'],
 		});
 
 		if (!user) throw new NotFoundException('User not found');
+		if (!this.canEditProfile(user, actor)) {
+			// The client apps read the assigned coach here to show their name; nothing more is shared.
+			if (actor?.coachId && actor.coachId === user.id) return { id: user.id, name: user.name, role: user.role };
+			throw new ForbiddenException('Cannot view this profile');
+		}
 
 		return {
 			id: user.id,
@@ -230,9 +237,56 @@ export class AuthService {
 			user: this.serialize(user),
 		};
 	}
-	async updateUserProfile(userId: string, dto: any) {
+	/** An admin controls the accounts in their tree, plus clients they coach that no admin owns. */
+	private isOwnedByAdmin(target: User, actor: ProfileActor) {
+		if (actor?.role !== UserRole.ADMIN || !actor.id || target.role === UserRole.SUPER_ADMIN) return false;
+		if (target.adminId) return target.adminId === actor.id;
+		return target.role === UserRole.CLIENT && target.coachId === actor.id;
+	}
+
+	/** Account-level control (status, deletion): super admin, or the owning admin. Never oneself. */
+	private assertCanManageAccount(target: User, actor: ProfileActor) {
+		if (actor?.role === UserRole.SUPER_ADMIN) return;
+		if (actor?.id !== target.id && this.isOwnedByAdmin(target, actor)) return;
+		throw new ForbiddenException('User is not under your administration');
+	}
+
+	private isCoachOf(target: User, actor: ProfileActor) {
+		const canCoach = actor?.role === UserRole.COACH || actor?.role === UserRole.ADMIN;
+		return canCoach && !!actor.id && target.role === UserRole.CLIENT && target.coachId === actor.id;
+	}
+
+	/** Who may see and edit a profile: its owner, a super admin, the owning admin, or the client's coach. */
+	private canEditProfile(target: User, actor: ProfileActor) {
+		if (!actor?.id) return false;
+		return (
+			actor.id === target.id ||
+			actor.role === UserRole.SUPER_ADMIN ||
+			this.isOwnedByAdmin(target, actor) ||
+			this.isCoachOf(target, actor)
+		);
+	}
+
+	private assertCanEditProfile(target: User, actor: ProfileActor) {
+		if (!this.canEditProfile(target, actor)) throw new ForbiddenException('Cannot edit this profile');
+	}
+
+	/** A client may only be handed to a coach inside the actor's own organization. */
+	private assertCanAssignTo(coach: User, actor: ProfileActor) {
+		if (![UserRole.COACH, UserRole.ADMIN].includes(coach.role)) throw new BadRequestException('Selected user is not a coach');
+		if (actor?.role === UserRole.SUPER_ADMIN) return;
+		if (actor?.id) {
+			if (coach.id === actor.id) return;
+			const orgAdminId = actor.role === UserRole.ADMIN ? actor.id : actor.adminId;
+			if (coach.role === UserRole.COACH && orgAdminId && coach.adminId === orgAdminId) return;
+		}
+		throw new ForbiddenException('Coach is not in your organization');
+	}
+
+	async updateUserProfile(userId: string, dto: any, actor: ProfileActor) {
 		const user = await this.userRepo.findOne({ where: { id: userId } });
 		if (!user) throw new NotFoundException('User not found');
+		this.assertCanEditProfile(user, actor);
 
 		// Only allow updating specific fields
 		const allowedFields = ['name', 'phone', 'gender', 'membership', 'defaultRestSeconds', 'FiberTarget', 'caloriesTarget', 'proteinPerDay', 'carbsPerDay', 'fatsPerDay', 'activityLevel', 'notes'];
@@ -937,22 +991,28 @@ export class AuthService {
 		};
 	}
 
-	async assignCoach(userId: string, coachId: string) {
+	async assignCoach(userId: string, coachId: string, actor: ProfileActor) {
 		const user = await this.userRepo.findOne({ where: { id: userId }, relations: ['coach'] });
 		if (!user) throw new NotFoundException('User not found');
 
 		const coach = await this.userRepo.findOne({ where: { id: coachId } });
 		if (!coach) throw new NotFoundException('Coach not found');
 
-		// Allow admins/coaches to assign coaches to CLIENT or TRAINER (or even ADMIN if you want)
-		if (![UserRole.CLIENT].includes(user.role)) {
-			// you can relax this if needed
-			// throw new BadRequestException('Only clients/trainers can be assigned to a coach');
+		if (actor?.role === UserRole.COACH) {
+			// A coach may hand over their own client, or pick up an unassigned one in their organization.
+			const orgAdminId = actor.adminId ?? actor.id;
+			const isUnassigned = user.role === UserRole.CLIENT && !user.coachId && user.adminId === orgAdminId;
+			if (!this.isCoachOf(user, actor) && !isUnassigned) throw new ForbiddenException('Client is not yours to assign');
+		} else {
+			this.assertCanManageAccount(user, actor);
 		}
+		this.assertCanAssignTo(coach, actor);
 
 		user.coach = coach;
 		user.coachId = coach.id;
-		if (coach.adminId) user.adminId = coach.adminId;
+		// An admin who coaches owns the client; their own adminId points at whoever created the admin.
+		const ownerAdminId = coach.role === UserRole.ADMIN ? coach.id : coach.adminId;
+		if (ownerAdminId) user.adminId = ownerAdminId;
 		await this.userRepo.save(user);
 
 		return { message: 'Coach assigned', user: this.serialize(user) };
@@ -1094,9 +1154,10 @@ export class AuthService {
 		return this.serializeWithPageAccess(user);
 	}
 
-	async updateProfile(userId: string, dto: UpdateProfileDto) {
+	async updateProfile(userId: string, dto: UpdateProfileDto, actor: ProfileActor) {
 		const user: any = await this.userRepo.findOne({ where: { id: userId } });
 		if (!user) throw new NotFoundException('User not found');
+		this.assertCanEditProfile(user, actor);
 
 		const set = (key: keyof typeof user, v: any) => {
 			if (typeof v !== 'undefined') user[key] = (v === '' ? null : v) as any;
@@ -1136,6 +1197,14 @@ export class AuthService {
 		return { users, total, page, totalPages: Math.ceil(total / limit) };
 	}
 
+	async deleteManagedUser(userId: string, actor: ProfileActor) {
+		const user = await this.userRepo.findOne({ where: { id: userId } });
+		if (!user) throw new NotFoundException('User not found');
+		this.assertCanManageAccount(user, actor);
+		return this.deleteUser(userId);
+	}
+
+	/** No ownership check: for self-deletion, or after deleteManagedUser has authorized the actor. */
 	async deleteUser(userId: string) {
 		const user = await this.userRepo.findOne({ where: { id: userId } });
 		if (!user) throw new NotFoundException('User not found');
@@ -1143,9 +1212,10 @@ export class AuthService {
 		return { message: 'User deleted' };
 	}
 
-	async setStatus(userId: string, status: UserStatus) {
+	async setStatus(userId: string, status: UserStatus, actor: ProfileActor) {
 		const user = await this.userRepo.findOne({ where: { id: userId } });
 		if (!user) throw new NotFoundException('User not found');
+		this.assertCanManageAccount(user, actor);
 		user.status = status;
 		await this.userRepo.save(user);
 		return this.serialize(user);
@@ -1204,9 +1274,17 @@ export class AuthService {
 		return this.serialize(user);
 	}
 
-	async updateUser(userId: string, dto: any, actor: { id: string; role: UserRole }) {
+	async updateUser(userId: string, dto: any, actor: ProfileActor) {
 		const user = await this.userRepo.findOne({ where: { id: userId } });
 		if (!user) throw new NotFoundException('User not found');
+
+		// Coaches reach only their own clients; admins only accounts they own.
+		if (actor?.role !== UserRole.COACH || !this.isCoachOf(user, actor)) this.assertCanManageAccount(user, actor);
+		if (dto.password && actor.role === UserRole.COACH) throw new ForbiddenException('Coaches cannot change passwords');
+		const grantable = [UserRole.CLIENT, UserRole.COACH, UserRole.ADMIN];
+		if (actor.role === UserRole.ADMIN && dto.role !== undefined && !grantable.includes(dto.role)) {
+			throw new ForbiddenException('Only super admin can grant super admin');
+		}
 
 		// ----- ADMIN / SUPER_ADMIN fields -----
 		const isAdmin = actor?.role === UserRole.ADMIN || actor?.role === UserRole.SUPER_ADMIN;
@@ -1260,6 +1338,8 @@ export class AuthService {
 					where: { id: dto.coachId, role: In([UserRole.COACH, UserRole.ADMIN]) },
 				});
 				if (!coach) throw new NotFoundException('Coach not found');
+				// Edit forms resend the current coach; only a change needs authorizing.
+				if (coach.id !== user.coachId) this.assertCanAssignTo(coach, actor);
 				user.coach = coach;
 				user.coachId = coach.id;
 			}
