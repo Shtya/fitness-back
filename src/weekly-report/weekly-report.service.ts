@@ -1,19 +1,33 @@
 // weekly-report/weekly-report.service.ts
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Not, IsNull, In } from 'typeorm';
 import { WeeklyReport } from 'entities/weekly-report.entity';
 import { ReportConfig } from 'entities/report-config.entity';
-import { User, UserRole, NotificationType, NotificationAudience } from 'entities/global.entity';
+import { User, UserRole, UserStatus, NotificationType, NotificationAudience } from 'entities/global.entity';
 import { NotificationService } from '../notification/notification.service';
 import { parsePagination } from 'common/pagination';
+import { dueStep, normalizeSchedule, sameTiming } from './report-schedule.util';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CLIENT_REPORT_STATUSES = ['submitted', 'pending', 'late'] as const;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MS = 86_400_000;
+/** A step missed for longer than this (server was down) is skipped, so nobody is messaged at an odd hour. */
+const SCHEDULE_GRACE_MS = 3 * 3_600_000;
+const SEND_BATCH = 20;
+const CLIENT_REPORT_URL = '/dashboard/my/report';
+
+const plainObject = (value: any): Record<string, any> | null => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+const isArabic = (value: string) => /[\u0600-\u06FF]/.test(value);
+
 type ClientReportStatus = (typeof CLIENT_REPORT_STATUSES)[number];
 
 @Injectable()
 export class WeeklyReportService {
+  private readonly logger = new Logger(WeeklyReportService.name);
+  private schedulesRunning = false;
+
   constructor(
     @InjectRepository(WeeklyReport)
     public readonly weeklyReportRepo: Repository<WeeklyReport>,
@@ -35,75 +49,79 @@ export class WeeklyReportService {
       throw new NotFoundException('User not found');
     }
 
-    const stamped = {
-      ...createDto,
-      userId,
-      adminId: user.adminId ?? null,
-      coachId: user.coachId ?? null,
+    const weekOf = String(createDto?.weekOf ?? '').slice(0, 10);
+    const weekMs = DATE_RE.test(weekOf) ? Date.parse(`${weekOf}T00:00:00Z`) : NaN;
+    if (Number.isNaN(weekMs)) throw new BadRequestException('weekOf must be a date (YYYY-MM-DD)');
+
+    // Only what the client fills in: feedback, review and read state belong to the server.
+    const answers = {
+      diet: plainObject(createDto.diet) ?? {},
+      training: plainObject(createDto.training) ?? {},
+      measurements: plainObject(createDto.measurements),
+      photos: plainObject(createDto.photos) ?? {},
+      customAnswers: plainObject(createDto.customAnswers),
     };
 
-    let existing = await this.weeklyReportRepo.findOne({
-      where: { userId, weekOf: createDto.weekOf },
-    });
+    let existing = await this.weeklyReportRepo.findOne({ where: { userId, weekOf } });
 
     if (!existing) {
+      // Sent twice today for the same week with another date picked: one report, not two.
       const start = new Date();
       start.setHours(0, 0, 0, 0);
-      const end = new Date();
-      end.setHours(23, 59, 59, 999);
-
-      existing = await this.weeklyReportRepo.createQueryBuilder('wr').where('wr.userId = :userId', { userId }).andWhere('wr.created_at BETWEEN :start AND :end', { start, end }).getOne();
+      const today = await this.weeklyReportRepo
+        .createQueryBuilder('wr')
+        .where('wr.userId = :userId', { userId })
+        .andWhere('wr.created_at >= :start', { start })
+        .orderBy('wr.created_at', 'DESC')
+        .getOne();
+      if (today && Math.abs(Date.parse(`${String(today.weekOf).slice(0, 10)}T00:00:00Z`) - weekMs) < 7 * DAY_MS) existing = today;
     }
 
-    if (existing) {
-      const merged = this.weeklyReportRepo.merge(existing, stamped);
-      const updated = await this.weeklyReportRepo.save(merged);
-
-      if (createDto.notifyCoach && user.coachId) {
-        await this.notificationService.createEvent({
-          event: 'weekly_report_updated',
-          locale,
-          payload: {
-            reportId: updated.id,
-            userId: user.id,
-            userName: user.name,
-            weekOf: updated.weekOf,
-            type: 'weekly_report',
-          },
-          audience: NotificationAudience.USER,
-          userId: user.coachId,
-          type: NotificationType.FORM_SUBMISSION,
-        });
-      }
-
-      return updated;
-    }
-
-    const report = this.weeklyReportRepo.create({
-      ...stamped,
-      user,
+    const updating = Boolean(existing);
+    const report: any = existing ?? this.weeklyReportRepo.create({ userId, user } as any);
+    const oldPhotos: any = existing?.photos ?? {};
+    const newPhotos: any = answers.photos;
+    Object.assign(report, {
+      weekOf,
+      adminId: user.adminId ?? null,
+      coachId: user.coachId ?? null,
+      diet: answers.diet,
+      training: answers.training,
+      measurements: answers.measurements ?? existing?.measurements ?? null,
+      photos: {
+        front: newPhotos.front ?? oldPhotos.front ?? null,
+        back: newPhotos.back ?? oldPhotos.back ?? null,
+        left: newPhotos.left ?? oldPhotos.left ?? null,
+        right: newPhotos.right ?? oldPhotos.right ?? null,
+        extras: Array.isArray(newPhotos.extras) && newPhotos.extras.length ? newPhotos.extras : (oldPhotos.extras ?? []),
+      },
+      customAnswers: answers.customAnswers ?? existing?.customAnswers ?? null,
     });
+    // Changed answers need a new look from the coach.
+    if (updating) Object.assign(report, { reviewedAt: null, reviewedById: null, reviewedBy: null });
 
-    const savedReport: any = await this.weeklyReportRepo.save(report);
+    const saved: any = await this.weeklyReportRepo.save(report);
 
-    if (createDto.notifyCoach && user.coachId) {
+    const recipientId = user.coachId || user.adminId;
+    if (createDto.notifyCoach !== false && recipientId) {
       await this.notificationService.createEvent({
-        event: 'weekly_report_submitted',
+        event: updating ? 'weekly_report_updated' : 'weekly_report_submitted',
         locale,
         payload: {
-          reportId: savedReport.id,
+          reportId: saved.id,
           userId: user.id,
           userName: user.name,
-          weekOf: createDto.weekOf,
+          weekOf,
           type: 'weekly_report',
+          url: `/dashboard/reports?tab=reports&report=${saved.id}`,
         },
         audience: NotificationAudience.USER,
-        userId: user.coachId,
+        userId: recipientId,
         type: NotificationType.FORM_SUBMISSION,
       });
     }
 
-    return savedReport;
+    return saved;
   }
 
   async findUserReports(userId: string, page: number = 1, limit: number = 10) {
@@ -143,6 +161,8 @@ export class WeeklyReportService {
       whereCondition.userId = userId;
     } else if (currentUser.role === UserRole.COACH) {
       whereCondition.user = { coachId: currentUser.id };
+    } else if (currentUser.role === UserRole.ADMIN) {
+      whereCondition.user = { adminId: currentUser.id };
     }
 
     const [reports, total] = await this.weeklyReportRepo.findAndCount({
@@ -207,6 +227,17 @@ export class WeeklyReportService {
     if (currentUser.role === UserRole.ADMIN && report.adminId !== currentUser.id && owner.adminId !== currentUser.id) throw new ForbiddenException('Access denied');
   }
 
+  /** The person themself, their admin, or a coach of the same organization. */
+  async assertCanViewUser(userId: string, currentUser: User) {
+    if (!UUID_RE.test(String(userId))) throw new BadRequestException('Invalid user id');
+    if (currentUser.id === userId || currentUser.role === UserRole.SUPER_ADMIN) return;
+    const target = await this.userRepo.findOne({ where: { id: userId } });
+    if (!target) throw new NotFoundException('User not found');
+    if (currentUser.role === UserRole.ADMIN && target.adminId === currentUser.id) return;
+    if (currentUser.role === UserRole.COACH && (target.coachId === currentUser.id || (currentUser.adminId && target.adminId === currentUser.adminId))) return;
+    throw new ForbiddenException('Access denied');
+  }
+
   async findReportById(id: string, currentUser: User) {
     const report = await this.weeklyReportRepo.findOne({
       where: { id },
@@ -239,18 +270,18 @@ export class WeeklyReportService {
       reviewedById: currentUser.id,
     };
 
-    if (typeof updateDto.coachFeedback === 'string') {
-      updateData.coachFeedback = updateDto.coachFeedback;
-      // كل ما الكوتش يكتب/يعدّل ملاحظة => تعتبر جديدة على العميل
-      updateData.isRead = false;
-    }
+    const feedback = typeof updateDto?.coachFeedback === 'string' ? updateDto.coachFeedback.trim() || null : undefined;
+    const newNote = Boolean(feedback) && feedback !== report.coachFeedback;
+    if (feedback !== undefined) updateData.coachFeedback = feedback;
+    // كل ما الكوتش يكتب/يعدّل ملاحظة => تعتبر جديدة على العميل
+    if (newNote) updateData.isRead = false;
 
     const updatedReport = await this.weeklyReportRepo.save({
       ...report,
       ...updateData,
     });
 
-    if (updateDto.coachFeedback) {
+    if (newNote) {
       await this.notificationService.createEvent({
         event: 'weekly_report_feedback',
         locale,
@@ -258,6 +289,7 @@ export class WeeklyReportService {
           reportId: report.id,
           weekOf: report.weekOf,
           type: 'weekly_report_feedback',
+          url: `${CLIENT_REPORT_URL}?tab=history&report=${report.id}`,
         },
         audience: NotificationAudience.USER,
         userId: report.userId,
@@ -268,11 +300,12 @@ export class WeeklyReportService {
     return updatedReport;
   }
 
-  async deleteReport(id: string) {
-    const report = await this.weeklyReportRepo.findOne({ where: { id } });
+  async deleteReport(id: string, currentUser: User) {
+    const report = await this.weeklyReportRepo.findOne({ where: { id }, relations: ['user'] });
     if (!report) {
       throw new NotFoundException('Report not found');
     }
+    this.assertStaffAccess(report, currentUser);
 
     await this.weeklyReportRepo.remove(report);
     return { message: 'Report deleted successfully' };
@@ -316,14 +349,9 @@ export class WeeklyReportService {
   }
 
   // ✅ عدد التقارير غير المُراجَعة للأدمن (reviewedAt is null)
-  async countUnreviewedReportsForAdmin(adminId: string) {
-    const count = await this.weeklyReportRepo.count({
-      where: {
-        adminId,
-        reviewedAt: IsNull(),
-      },
-    });
-
+  async countUnreviewedReports(currentUser: User) {
+    const own = currentUser.role === UserRole.COACH ? { coachId: currentUser.id } : { adminId: currentUser.id };
+    const count = await this.weeklyReportRepo.count({ where: { ...own, reviewedAt: IsNull() } });
     return { count };
   }
 
@@ -332,7 +360,7 @@ export class WeeklyReportService {
     const count = await this.weeklyReportRepo.count({
       where: {
         userId,
-        coachFeedback: Not(IsNull()),
+        coachFeedback: Not(In([''])), // also leaves out NULL: NULL NOT IN ('') is not true
         isRead: false,
       },
     });
@@ -342,28 +370,60 @@ export class WeeklyReportService {
 
   /* ─── Report Config (per coach/admin) ─── */
 
-  async getReportConfig(coachId: string) {
-    const row = await this.reportConfigRepo.findOne({ where: { coachId } });
-    return row?.config ?? null;
+  private async findConfig(ownerId: string) {
+    return (await this.reportConfigRepo.findOne({ where: { coachId: ownerId } }))?.config ?? null;
   }
 
-  async saveReportConfig(coachId: string, config: any) {
-    let row = await this.reportConfigRepo.findOne({ where: { coachId } });
-    if (row) {
-      row.config = config;
-      return (await this.reportConfigRepo.save(row)).config;
+  /** The staff view: the settings plus when the last automatic message went out. */
+  async getStaffReportConfig(ownerId: string) {
+    const config = await this.findConfig(ownerId);
+    if (!config) return null;
+    const { _run, ...rest } = config;
+    return { ...rest, lastRun: _run?.at ? { at: _run.at, step: _run.step, sent: _run.sent ?? 0 } : null };
+  }
+
+  /** What the client form needs. The schedule and the messages stay with the staff. */
+  async getClientReportConfig(ownerId: string) {
+    const config = await this.findConfig(ownerId);
+    if (!config) return null;
+    const { _run, notifications, ...rest } = config;
+    return rest;
+  }
+
+  async saveReportConfig(ownerId: string, body: any) {
+    const input = plainObject(body);
+    if (!input) throw new BadRequestException('Invalid report settings');
+    const { _run, lastRun, ...rest } = input;
+    const before = await this.findConfig(ownerId);
+    const next = normalizeSchedule(rest.notifications);
+    const config: Record<string, any> = { ...rest, notifications: next };
+
+    if (!before) {
+      if (next.enabled) config._run = this.startingPoint(next);
+      await this.reportConfigRepo.save(this.reportConfigRepo.create({ coachId: ownerId, config }));
+    } else if (sameTiming(normalizeSchedule(before.notifications), next)) {
+      // The scheduler may be writing _run right now: keep whatever the row holds.
+      await this.reportConfigRepo.query(
+        `UPDATE report_configs SET config = $1::jsonb || CASE WHEN config ? '_run' THEN jsonb_build_object('_run', config->'_run') ELSE '{}'::jsonb END, updated_at = now() WHERE "coachId" = $2`,
+        [JSON.stringify(config), ownerId],
+      );
+    } else {
+      config._run = { ...before._run, ...this.startingPoint(next) };
+      await this.reportConfigRepo.update({ coachId: ownerId }, { config });
     }
-    const created = await this.reportConfigRepo.save(
-      this.reportConfigRepo.create({ coachId, config }),
-    );
-    return created.config;
+    return this.getStaffReportConfig(ownerId);
+  }
+
+  /** A new schedule starts from its next send time; it never sends for a time that already passed. */
+  private startingPoint(schedule: ReturnType<typeof normalizeSchedule>) {
+    const { cycle, step } = dueStep(schedule, new Date());
+    return { cycle, doneStep: step };
   }
 
   /* ─── Clients Report Status (paginated) ─── */
 
   async getClientsReportStatus(
-    adminId: string,
-    role: UserRole,
+    currentUser: User,
     page = 1,
     limit = 20,
     search = '',
@@ -371,10 +431,10 @@ export class WeeklyReportService {
   ) {
     const { take, skip } = this.normalizePagination(page, limit);
 
-    // Config is always scoped to adminId — coaches share the admin's config
+    // Same scope as the reports tab: an admin sees the whole gym, a coach sees their own clients.
     const clients = await this.userRepo.find({
-      where: { adminId, role: UserRole.CLIENT } as any,
-      select: ['id', 'name', 'email', 'phone'] as any,
+      where: this.ownClients(currentUser) as any,
+      select: ['id', 'name', 'email', 'phone', 'created_at'] as any,
       order: { name: 'ASC' } as any,
     });
 
@@ -383,7 +443,7 @@ export class WeeklyReportService {
       .innerJoin('wr.user', 'u')
       .select('wr.userId', 'userId')
       .addSelect('MAX(wr.created_at)', 'lastReportAt')
-      .where('u.adminId = :adminId AND u.role = :role', { adminId, role: UserRole.CLIENT })
+      .where(`u.${currentUser.role === UserRole.COACH ? 'coachId' : 'adminId'} = :scopeId AND u.role = :role`, { scopeId: currentUser.id, role: UserRole.CLIENT })
       .groupBy('wr.userId')
       .getRawMany<{ userId: string; lastReportAt: string | Date }>();
     const latestByUser = new Map(latestRows.map(r => [r.userId, new Date(r.lastReportAt)]));
@@ -396,8 +456,9 @@ export class WeeklyReportService {
     lateStart.setDate(lateStart.getDate() - 14);
     lateStart.setHours(0, 0, 0, 0);
 
-    const statusOf = (last?: Date): ClientReportStatus => {
-      if (!last || last < lateStart) return 'late';
+    const statusOf = (last: Date | undefined, joined: Date): ClientReportStatus => {
+      if (!last) return joined >= weekStart ? 'pending' : 'late';
+      if (last < lateStart) return 'late';
       return last >= weekStart ? 'submitted' : 'pending';
     };
 
@@ -408,7 +469,7 @@ export class WeeklyReportService {
         name: (client as any).name,
         email: (client as any).email,
         phone: (client as any).phone,
-        status: statusOf(lastReportAt ?? undefined),
+        status: statusOf(lastReportAt ?? undefined, new Date((client as any).created_at)),
         lastReportAt,
       };
     });
@@ -432,35 +493,129 @@ export class WeeklyReportService {
 
   /* ─── Send Reminder Notifications ─── */
 
-  async sendReminderToClients(ownerId: string, clientIds: string[], locale: string) {
-    const ids = (Array.isArray(clientIds) ? clientIds : []).filter(id => typeof id === 'string' && UUID_RE.test(id));
+  private ownClients(currentUser: User) {
+    return currentUser.role === UserRole.COACH
+      ? { coachId: currentUser.id, role: UserRole.CLIENT }
+      : { adminId: currentUser.id, role: UserRole.CLIENT };
+  }
+
+  async sendReminderToClients(currentUser: User, ownerId: string, clientIds: string[], locale: string) {
+    const ids = [...new Set(Array.isArray(clientIds) ? clientIds : [])].filter(id => typeof id === 'string' && UUID_RE.test(id));
     if (!ids.length) return { sent: 0 };
 
-    const clients = await this.userRepo.findBy({ id: In(ids), adminId: ownerId, role: UserRole.CLIENT } as any);
+    const clients = await this.userRepo.findBy({ ...this.ownClients(currentUser), id: In(ids) } as any);
+    if (!clients.length) return { sent: 0 };
 
     const ar = String(locale || '').toLowerCase().startsWith('ar');
-    const title = ar ? 'تذكير بالتقرير الأسبوعي 🔔' : 'Weekly Report Reminder 🔔';
-    const config: any = clients.length ? await this.getReportConfig(ownerId) : null;
-    const customMessage = String(config?.notifications?.reminderMessage ?? '').trim();
+    const custom = normalizeSchedule((await this.findConfig(ownerId))?.notifications).reminderMessage;
+    const sent = await this.sendToClients(clients.map(c => c.id), 'reminder', custom, ar);
+    return { sent };
+  }
+
+  private async sendToClients(clientIds: string[], kind: 'request' | 'reminder', custom: string, fallbackArabic: boolean, extra: Record<string, any> = {}) {
+    const ar = custom ? isArabic(custom) : fallbackArabic;
+    const title =
+      kind === 'request'
+        ? ar ? 'موعد التقرير الأسبوعي 📋' : 'Time for your weekly report 📋'
+        : ar ? 'تذكير بالتقرير الأسبوعي 🔔' : 'Weekly Report Reminder 🔔';
     const message =
-      customMessage ||
-      (ar
-        ? 'لم نستلم تقرير المتابعة الأسبوعي منك بعد. يرجى إكماله في أقرب وقت للحفاظ على متابعتك مع مدربك. 🏋️'
-        : 'Your weekly report has not been submitted yet. Please complete it as soon as possible.');
+      custom ||
+      (kind === 'request'
+        ? ar ? 'حان موعد تقرير المتابعة الأسبوعي. املأه علشان مدربك يتابع تقدمك.' : 'It is time to send your weekly follow-up report so your coach can track your progress.'
+        : ar
+          ? 'لم نستلم تقرير المتابعة الأسبوعي منك بعد. يرجى إكماله في أقرب وقت للحفاظ على متابعتك مع مدربك. 🏋️'
+          : 'Your weekly report has not been submitted yet. Please complete it as soon as possible.');
 
-    await Promise.all(
-      clients.map(client =>
-        this.notificationService.create({
-          type: NotificationType.FORM_SUBMISSION,
-          title,
-          message,
-          audience: NotificationAudience.USER,
-          userId: client.id,
-        }),
-      ),
-    );
+    let sent = 0;
+    for (let i = 0; i < clientIds.length; i += SEND_BATCH) {
+      const results = await Promise.allSettled(
+        clientIds.slice(i, i + SEND_BATCH).map(userId =>
+          this.notificationService.create({
+            type: NotificationType.FORM_SUBMISSION,
+            title,
+            message,
+            data: { type: `weekly_report_${kind}`, url: CLIENT_REPORT_URL, ...extra },
+            audience: NotificationAudience.USER,
+            userId,
+          }),
+        ),
+      );
+      for (const r of results) {
+        if (r.status === 'fulfilled') sent++;
+        else this.logger.warn(`weekly report ${kind} failed: ${(r.reason as any)?.message || r.reason}`);
+      }
+    }
+    return sent;
+  }
 
-    return { sent: clients.length };
+  /* ─── Automatic weekly request and reminders ─── */
+
+  /** Called every minute. Each step of each gym goes out once, even with two server processes. */
+  async runSchedules(now = new Date()) {
+    if (this.schedulesRunning) return;
+    this.schedulesRunning = true;
+    try {
+      const rows = await this.reportConfigRepo
+        .createQueryBuilder('c')
+        .where(`c.config->'notifications'->>'enabled' = 'true'`)
+        .getMany();
+      for (const row of rows) {
+        try {
+          await this.runSchedule(row, now);
+        } catch (error: any) {
+          this.logger.warn(`weekly report schedule for ${row.coachId}: ${error?.message || error}`);
+        }
+      }
+    } finally {
+      this.schedulesRunning = false;
+    }
+  }
+
+  private async runSchedule(row: ReportConfig, now: Date) {
+    const schedule = normalizeSchedule(row.config?.notifications);
+    const due = dueStep(schedule, now);
+    const run = row.config?._run ?? null;
+    if (run?.cycle === due.cycle && Number(run.doneStep) >= due.step) return;
+    if (due.lateMs > SCHEDULE_GRACE_MS) return;
+
+    const claim = { ...run, cycle: due.cycle, doneStep: due.step };
+    const claimed = await this.reportConfigRepo
+      .createQueryBuilder()
+      .update(ReportConfig)
+      .set({ config: () => `jsonb_set(config, '{_run}', CAST(:claim AS jsonb))` })
+      .where(`id = :id AND config->'_run' IS NOT DISTINCT FROM CAST(:old AS jsonb)`)
+      .setParameters({ id: row.id, claim: JSON.stringify(claim), old: run ? JSON.stringify(run) : null })
+      .execute();
+    if (!claimed.affected) return;
+
+    const clientIds = await this.clientsToAsk(row.coachId, due.since, now);
+    const kind = due.step === 0 ? 'request' : 'reminder';
+    const sent = await this.sendToClients(clientIds, kind, due.step === 0 ? schedule.initialMessage : schedule.reminderMessage, true, {
+      cycle: due.cycle,
+      step: due.step,
+    });
+    await this.reportConfigRepo.query(`UPDATE report_configs SET config = jsonb_set(config, '{_run}', (config->'_run') || $1::jsonb) WHERE id = $2`, [
+      JSON.stringify({ at: now.toISOString(), step: due.step, sent }),
+      row.id,
+    ]);
+    this.logger.log(`weekly report ${kind} (${due.cycle} #${due.step}) for ${row.coachId}: ${sent} client(s)`);
+  }
+
+  /** Active clients with a running subscription who have not sent a report since this week's request day. */
+  private async clientsToAsk(ownerId: string, since: Date, now: Date) {
+    const rows = await this.userRepo
+      .createQueryBuilder('u')
+      .select('u.id', 'id')
+      .where('u.role = :role AND u.status = :status', { role: UserRole.CLIENT, status: UserStatus.ACTIVE })
+      .andWhere('(u.adminId = :ownerId OR (u.adminId IS NULL AND u.coachId = :ownerId))', { ownerId })
+      .andWhere('(u.subscriptionEnd IS NULL OR u.subscriptionEnd >= :today)', { today: now.toISOString().slice(0, 10) })
+      .andWhere(qb => {
+        const sent = qb.subQuery().select('1').from(WeeklyReport, 'wr').where('wr.userId = u.id AND wr.created_at >= :since').getQuery();
+        return `NOT EXISTS ${sent}`;
+      })
+      .setParameter('since', since)
+      .getRawMany<{ id: string }>();
+    return rows.map(r => r.id);
   }
 
   private normalizePagination(pageInput?: number | string, limitInput?: number | string, maxLimit = 100) {

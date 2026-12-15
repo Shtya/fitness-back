@@ -1,5 +1,5 @@
 // weekly-report/weekly-report.controller.ts
-import { Controller, Post, Get, Put, Delete, Body, Param, Query, UseGuards, Request, BadRequestException } from '@nestjs/common';
+import { Controller, Post, Get, Put, Delete, Body, Param, Query, UseGuards, Request, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { WeeklyReportService } from './weekly-report.service';
 import { JwtAuthGuard } from 'src/auth/guard/jwt-auth.guard';
 import { RolesGuard } from 'common/guards/roles.guard';
@@ -15,7 +15,7 @@ export class WeeklyReportController {
   @Post()
   @Roles(UserRole.CLIENT)
   async create(@Request() req, @Body() createDto: any) {
-    const locale = String(req?.headers?.['x-locale'] || req?.headers?.['accept-language'] || 'en');
+    const locale = String(req?.body?.locale || req?.headers?.['x-locale'] || req?.headers?.['accept-language'] || 'en');
     return this.weeklyReportService.createReport(req.user.id, createDto, locale);
   }
 
@@ -29,36 +29,16 @@ export class WeeklyReportController {
   }
 
   @Get('coach')
-  async findAllCoach(@Query() query: any, @Query('user_id') userId?: string) {
-    const { search = '', page = 1, limit = 20, sortBy = 'createdAt', sortOrder = 'DESC', filters } = query ?? {};
-
-    let parsedFilters: Record<string, any> = {};
-
-    if (typeof filters === 'string') {
-      try {
-        parsedFilters = JSON.parse(filters);
-      } catch {
-        parsedFilters = {};
-      }
-    } else if (filters && typeof filters === 'object') {
-      parsedFilters = { ...filters };
-    }
-
-    const known = new Set(['search', 'page', 'limit', 'sortBy', 'sortOrder', 'filters', 'userId']);
-    for (const [k, v] of Object.entries(query || {})) {
-      if (!known.has(k) && typeof v !== 'undefined') parsedFilters[k] = v;
-    }
-
-    if (userId) parsedFilters.coachId = userId;
-
-    return CRUD.findAll(this.weeklyReportService.weeklyReportRepo, 'p', search, Number(page), Number(limit), sortBy, (sortOrder || 'DESC') as 'ASC' | 'DESC', [], ['weekOf'], parsedFilters);
+  @Roles(UserRole.COACH, UserRole.ADMIN, UserRole.SUPER_ADMIN)
+  async findAllCoach(@Request() req, @Query() query: any) {
+    return this.weeklyReportService.listStaffReports(req.user, query);
   }
 
   // ✅ عدّاد التقارير غير المراجَعة للأدمن
   @Get('admin/unreviewed/count')
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.ADMIN, UserRole.COACH)
   async getAdminUnreviewedCount(@Request() req) {
-    return this.weeklyReportService.countUnreviewedReportsForAdmin(req.user.id);
+    return this.weeklyReportService.countUnreviewedReports(req.user);
   }
 
   // ✅ عدّاد ملاحظات الكوتش غير المقروءة للعميل
@@ -74,13 +54,16 @@ export class WeeklyReportController {
   }
 
   @Get('admins/:adminId/clients')
-  async getAdminClients(@Param('adminId') adminId: string, @Query() query: any) {
+  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
+  async getAdminClients(@Param('adminId') adminId: string, @Query() query: any, @Request() req) {
     if (!adminId) throw new BadRequestException('adminId required');
-    return CRUD.findAll(this.weeklyReportService.weeklyReportRepo, 'p', query.search, query.page, query.limit, query.sortBy, query.sortOrder ?? 'DESC', ['user'], ['weekOf'], { adminId: adminId });
+    if (req.user.role === UserRole.ADMIN && req.user.id !== adminId) throw new ForbiddenException('Access denied');
+    return this.weeklyReportService.listStaffReports(req.user, { ...query, filters: { adminId } });
   }
 
   @Get('users/:userId/weekly-reports')
-  async getUserReports(@Param('userId') userId: string, @Query() query: any) {
+  async getUserReports(@Param('userId') userId: string, @Query() query: any, @Request() req) {
+    await this.weeklyReportService.assertCanViewUser(userId, req.user);
     return CRUD.findAll(this.weeklyReportService.weeklyReportRepo, 'p', query.search, query.page, query.limit, query.sortBy, query.sortOrder ?? 'DESC', [], ['weekOf'], { userId: userId });
   }
 
@@ -88,7 +71,7 @@ export class WeeklyReportController {
   @Put(':id/feedback')
   @Roles(UserRole.COACH, UserRole.ADMIN)
   async updateFeedback(@Param('id') id: string, @Body() updateDto: { coachFeedback?: string }, @Request() req) {
-    const locale = String(req?.headers?.['x-locale'] || req?.headers?.['accept-language'] || 'en');
+    const locale = String(req?.body?.locale || req?.headers?.['x-locale'] || req?.headers?.['accept-language'] || 'en');
     return this.weeklyReportService.updateFeedback(id, updateDto, req.user, locale);
   }
 
@@ -100,8 +83,8 @@ export class WeeklyReportController {
 
   @Delete(':id')
   @Roles(UserRole.ADMIN)
-  async remove(@Param('id') id: string) {
-    return this.weeklyReportService.deleteReport(id);
+  async remove(@Param('id') id: string, @Request() req) {
+    return this.weeklyReportService.deleteReport(id, req.user);
   }
 
   @Get('user/stats')
@@ -120,7 +103,7 @@ export class WeeklyReportController {
     });
     const ownerId = (user as any)?.adminId || (user as any)?.coachId;
     if (!ownerId) return null;
-    return this.weeklyReportService.getReportConfig(ownerId);
+    return this.weeklyReportService.getClientReportConfig(ownerId);
   }
 
   @Get('coach/athletes-reports')

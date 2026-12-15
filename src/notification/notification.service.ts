@@ -128,6 +128,16 @@ export class NotificationService {
 						data,
 					})
 					.catch(e => this.logger.error('[WebPush] WhatsApp push failed', e));
+			} else if (String(opts.data?.type || '').startsWith('weekly_report') && opts.data?.url) {
+				this.webPushService
+					.sendToUser(opts.userId, {
+						title: opts.title,
+						body: opts.message || '',
+						url: opts.data.url,
+						tag: `weekly-report-${opts.data.reportId || opts.userId}`,
+						data: opts.data,
+					})
+					.catch(e => this.logger.error('[WebPush] weekly report push failed', e));
 			}
 		}
 

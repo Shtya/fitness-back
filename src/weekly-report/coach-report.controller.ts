@@ -23,7 +23,7 @@ export class CoachReportController {
 
   @Get('report-config')
   async getConfig(@Request() req) {
-    return this.weeklyReportService.getReportConfig(this.resolveOwnerId(req.user));
+    return this.weeklyReportService.getStaffReportConfig(this.resolveOwnerId(req.user));
   }
 
   @Put('report-config')
@@ -40,8 +40,7 @@ export class CoachReportController {
     @Query('status') statusFilter = '',
   ) {
     return this.weeklyReportService.getClientsReportStatus(
-      this.resolveOwnerId(req.user),
-      req.user.role,
+      req.user,
       Number(page) || 1,
       Number(limit) || 20,
       search,
@@ -51,7 +50,7 @@ export class CoachReportController {
 
   @Post('report-reminder')
   async sendReminder(@Request() req, @Body() body: { clientIds: string[] }) {
-    const locale = String(req?.headers?.['x-locale'] || req?.headers?.['accept-language'] || 'ar');
-    return this.weeklyReportService.sendReminderToClients(this.resolveOwnerId(req.user), body?.clientIds || [], locale);
+    const locale = String(req?.body?.locale || req?.headers?.['x-locale'] || req?.headers?.['accept-language'] || 'ar');
+    return this.weeklyReportService.sendReminderToClients(req.user, this.resolveOwnerId(req.user), body?.clientIds || [], locale);
   }
 }
