@@ -1,9 +1,15 @@
-import { IsString, IsOptional, IsArray, IsBoolean, ValidateNested, IsNumber, Min, Max, IsDateString, IsIn, ValidateIf } from 'class-validator';
+import { IsString, IsOptional, IsArray, IsBoolean, ValidateNested, IsNumber, Min, Max, IsDateString, IsIn, ValidateIf, Matches, MaxLength } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class MealLogItemDto {
 	@IsString()
 	name!: string;
+
+	/** The plan item's id, so items with the same name are ticked apart. */
+	@IsOptional()
+	@IsString()
+	@MaxLength(64)
+	itemId?: string;
 
 	@IsBoolean()
 	taken!: boolean;
@@ -13,7 +19,7 @@ export class MealLogItemDto {
 	qty?: number;
 
 	@IsOptional()
-	@IsIn(['g', 'count' , 'mg'])
+	@IsIn(['g', 'count', 'mg', 'ml'])
 	unit?: string;
 }
 
@@ -42,7 +48,7 @@ export class ExtraFoodDto {
 	fat?: number;
 
 		@IsOptional()
-	@IsIn(['g', 'count', 'mg'])
+	@IsIn(['g', 'count', 'mg', 'ml'])
 	unit?: string;
 }
 
@@ -83,6 +89,11 @@ export class LogMealDto {
 
 	@IsDateString()
 	eatenAt!: string;
+
+	/** The day being marked, in the person's own calendar. Older apps leave it out: it then comes from eatenAt. */
+	@IsOptional()
+	@Matches(/^\d{4}-\d{2}-\d{2}$/)
+	date?: string;
 
 	@IsNumber()
 	@Min(1)

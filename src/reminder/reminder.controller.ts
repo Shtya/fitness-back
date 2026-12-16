@@ -16,6 +16,10 @@ function currentUserId(req: any): string {
 class SnoozeDto {
 	@IsInt()
 	minutes!: number;
+
+	@IsDateString()
+	@IsOptional()
+	until?: string;
 }
 
 class UpdateUserSettingsDto {
@@ -38,6 +42,10 @@ class UpdateUserSettingsDto {
 	@IsObject()
 	@IsOptional()
 	quietHours?: { start: string; end: string };
+
+	@IsBoolean()
+	@IsOptional()
+	quietHoursEnabled?: boolean;
 
 	@IsIn(['low', 'normal', 'high'])
 	@IsOptional()
@@ -64,12 +72,14 @@ export class RemindersController {
 	constructor(private readonly svc: RemindersService) { }
 	// Endpoint to test sending reminder via WebSocket
 	@Post('test-send-websocket')
-	async testSendWebSocket(@Body() body: { reminderId: string; userId: string }) {
-		const { reminderId, userId } = body;
+	@UseGuards(JwtAuthGuard)
+	async testSendWebSocket(@Req() req: any, @Body() body: { reminderId: string }) {
+		const { reminderId } = body;
+		const userId = currentUserId(req);
 
 		let reminder: any;
 		try {
-			reminder = await this.svc.getReminderRepo().findOne({ where: { id: reminderId } });
+			reminder = await this.svc.getReminderRepo().findOne({ where: { id: reminderId, userId } });
 			if (!reminder) {
 				return { success: false, error: 'Reminder not found' };
 			}
@@ -92,12 +102,10 @@ export class RemindersController {
 	}
 
 	@Post('test-push-direct')
-	async testPushDirect(@Body() body: { userId: string; title?: string; body?: string }) {
-		const { userId, title = 'Test Reminder', body: msgBody = 'This is a test push notification' } = body;
-
-		if (!userId) {
-			return { success: false, error: 'userId is required' };
-		}
+	@UseGuards(JwtAuthGuard)
+	async testPushDirect(@Req() req: any, @Body() body: { title?: string; body?: string }) {
+		const userId = currentUserId(req);
+		const { title = 'Test Reminder', body: msgBody = 'This is a test push notification' } = body;
 
 		const payload = {
 			title,
@@ -139,6 +147,12 @@ export class RemindersController {
 	async sendNow(@Req() req: any, @Body() dto: any) {
 		const userId: string = currentUserId(req);
 		return this.svc.sendNow(userId, dto);
+	}
+
+	@Get('prayer-times')
+	@UseGuards(JwtAuthGuard)
+	async prayerTimes(@Req() req: any) {
+		return this.svc.prayerTimes(currentUserId(req));
 	}
 
 	@Get('settings/user')
@@ -185,16 +199,16 @@ export class RemindersController {
 
 	@Put(':id/complete')
 	@UseGuards(JwtAuthGuard)
-	async complete(@Req() req: any, @Param('id') id: string) {
+	async complete(@Req() req: any, @Param('id') id: string, @Body() body?: { at?: string }) {
 		const uid = currentUserId(req);
-		return this.svc.complete(uid, id);
+		return this.svc.complete(uid, id, body?.at);
 	}
 
 	@Put(':id/snooze')
 	@UseGuards(JwtAuthGuard)
 	async snooze(@Req() req: any, @Param('id') id: string, @Body() body: SnoozeDto) {
 		const uid = currentUserId(req);
-		return this.svc.snooze(uid, id, body.minutes);
+		return this.svc.snooze(uid, id, body.minutes, body.until);
 	}
 
 	/* -------------------------- User Settings -------------------------- */

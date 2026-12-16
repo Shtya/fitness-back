@@ -1,13 +1,15 @@
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, FindOptionsWhere } from 'typeorm';
+import { IsNull, LessThanOrEqual, Not, Repository, FindOptionsWhere } from 'typeorm';
+import { isUUID } from 'class-validator';
 import * as webpush from 'web-push';
 
-import { Reminder, UserReminderSettings, PushSubscription, NotificationLog, ReminderSchedule, ScheduleMode, ReminderType, Priority, IntervalUnit } from 'entities/alert.entity';
+import { Reminder, UserReminderSettings, PushSubscription, NotificationLog, ReminderSchedule, ScheduleMode, ReminderType, Priority } from 'entities/alert.entity';
 import { User } from '../../entities/global.entity';
-import { ExpoPushService } from '../notification/expo-push.service';
-import { BadgeService } from '../notification/badge.service';
-import { NOTIFICATION_CHANNELS } from '../notification/notification-channels';
+import { isTimeZone, ringTimes, zoneClock } from '../../common/occurrences';
+import { NotificationGateway } from '../notification/notification.gateway';
+import { DEFAULT_ZONE, PushDeliveryService } from '../notification/push-delivery.service';
+import { PrayerTimesService } from './prayer-times.service';
 
 @Injectable()
 export class RemindersService {
@@ -25,10 +27,9 @@ export class RemindersService {
 
 		@InjectRepository(User)
 		private readonly userRepo: Repository<User>,
-		private readonly expoPushService: ExpoPushService,
-		private readonly badgeService: BadgeService,
-
-
+		private readonly pushDelivery: PushDeliveryService,
+		private readonly notificationGateway: NotificationGateway,
+		private readonly prayers: PrayerTimesService,
 	) {
 		const pub = process.env.VAPID_PUBLIC_KEY;
 		const priv = process.env.VAPID_PRIVATE_KEY;
@@ -102,74 +103,75 @@ export class RemindersService {
 
 
 
-async processDueReminders(now: Date = new Date()) {
-  const active = await this.remindersRepo.find({
-    where: { isActive: true, isCompleted: false },
-    relations: ['user'],
-  });
+	/** Rings what is due. Anything older than this was missed (the server was down) and only moves on. */
+	private static readonly LATE_MS = 10 * 60_000;
 
-  // Wider window: accept reminders from 55s ago up to 5s in future
-  // This covers cron jitter while preventing double-fires (next occurrence
-  // is always advanced past now+60s after firing)
-  const PAST_WINDOW_MS = 55_000;
-  const FUTURE_WINDOW_MS = 5_000;
+	async processDueReminders(now: Date = new Date()) {
+		const due = await this.remindersRepo.find({
+			where: { isActive: true, isCompleted: false, reminderTime: LessThanOrEqual(new Date(now.getTime() + 5_000)) },
+		});
+		for (const rem of due) {
+			try {
+				const at = rem.reminderTime.getTime();
+				// The next one after this occurrence, and not in the past.
+				const next = await this.nextFor(rem, new Date(Math.max(at, now.getTime()) + 1_000));
+				// Whoever moves the time rings it, so two server processes never ring the same one.
+				const claimed = await this.remindersRepo.update({ id: rem.id, reminderTime: rem.reminderTime }, { reminderTime: next });
+				if (!claimed.affected || now.getTime() - at > RemindersService.LATE_MS) continue;
+				await this.ring(rem, at);
+			} catch (err) {
+				this.logger.error(`Failed to process reminder ${rem.id}:`, err);
+			}
+		}
+		// Prayer times that could not be read, and reminders an older version left without a time.
+		if (now.getMinutes() % 30 === 7) await this.fillMissingTimes(now);
+	}
 
-  let sentCount = 0;
+	private async ring(rem: Reminder, at: number) {
+		const minute = Math.floor(at / 60_000);
+		try {
+			this.reminderGateway?.sendReminderToUser(rem.userId, { ...rem, at: new Date(at).toISOString() });
+		} catch (err) {
+			this.logger.error(`WebSocket send failed for reminder ${rem.id}:`, err);
+		}
+		await this.pushDelivery.send(rem.userId, {
+			kind: 'reminder',
+			title: rem.title || (l => (l === 'ar' ? 'تذكير' : 'Reminder')),
+			body: rem.description || (l => (l === 'ar' ? 'حان وقت التذكير' : 'It is time')),
+			data: { type: 'reminder', reminderId: rem.id, at: minute * 60_000 },
+			tag: `reminder_${rem.id}_${minute}`,
+			urgent: rem.priority === Priority.HIGH,
+			alarm: { id: rem.id, at },
+		});
+	}
 
-  for (const rem of active) {
-    try {
-      const next = rem.reminderTime ?? this.computeNextOccurrence(rem, now);
-      if (!next) continue;
+	private async fillMissingTimes(now: Date) {
+		const rows = await this.remindersRepo.find({
+			where: { isActive: true, isCompleted: false, reminderTime: IsNull(), schedule: { mode: Not(ScheduleMode.ONCE) } },
+		});
+		for (const rem of rows) {
+			const next = await this.nextFor(rem, now).catch(() => null);
+			if (next) await this.remindersRepo.update({ id: rem.id, reminderTime: IsNull() }, { reminderTime: next });
+		}
+	}
 
-      const diff = next.getTime() - now.getTime();
-      const isDue = diff >= -PAST_WINDOW_MS && diff <= FUTURE_WINDOW_MS;
+	/** The next ring in the user's own zone (the app keeps it equal to the phone's). */
+	private async nextFor(rem: Reminder, from: Date): Promise<Date | null> {
+		const settings = await this.settingsRepo.findOne({ where: { userId: rem.userId } });
+		const zone = [settings?.timezone, rem.schedule?.timezone].find(isTimeZone) ?? DEFAULT_ZONE;
+		const clock = zoneClock(zone);
+		const [at] = ringTimes(rem.schedule, {
+			from: from.getTime(),
+			clock,
+			anchor: rem.createdAt ? clock.parts(new Date(rem.createdAt).getTime()).dateKey : undefined,
+			prayerTime: rem.schedule?.mode === ScheduleMode.PRAYER ? await this.prayers.around(settings?.city, settings?.country, from) : undefined,
+		});
+		return at ? new Date(at) : null;
+	}
 
-      if (!isDue) continue;
-
-      // ── Send via Expo push (primary - works when app is closed) ──
-      try {
-        const user = rem.user ?? await this.userRepo.findOne({ where: { id: rem.userId } });
-        if (user?.expoPushTokens?.length) {
-          const pushResult = await this.expoPushService.sendToTokens(user.expoPushTokens, {
-            title: rem.title || 'Reminder',
-            body: rem.description ?? '🔔 You have a reminder',
-            data: { type: 'reminder', reminderId: rem.id },
-            channelId: NOTIFICATION_CHANNELS.REMINDERS,
-            badge: await this.badgeService.getTotalBadge(rem.userId),
-          });
-          if (pushResult.deadTokens?.length) {
-            const next = user.expoPushTokens.filter((t) => !pushResult.deadTokens.includes(t));
-            await this.userRepo.update(user.id, { expoPushTokens: next });
-          }
-        }
-      } catch (expoErr) {
-        this.logger.error(`Expo push failed for reminder ${rem.id}:`, expoErr);
-      }
-
-      // ── Send via WebSocket (secondary - only works when app is open) ──
-      try {
-        if (this.reminderGateway?.isUserConnected(rem.userId)) {
-          this.reminderGateway.sendReminderToUser(rem.userId, rem);
-        }
-      } catch (wsErr) {
-        this.logger.error(`WebSocket send failed for reminder ${rem.id}:`, wsErr);
-      }
-
-      // ── Advance reminderTime to next occurrence so it doesn't re-fire ──
-      const nextAfter = this.computeNextOccurrence(rem, new Date(now.getTime() + 61_000));
-      rem.reminderTime = nextAfter ?? null;
-      await this.remindersRepo.save(rem);
-
-      sentCount++;
-    } catch (err) {
-      this.logger.error(`Failed to process reminder ${rem.id}:`, err);
-    }
-  }
-
-  if (sentCount > 0) {
-    this.logger.log(`✅ Processed ${sentCount} due reminder(s)`);
-  }
-}
+	private changed(userId: string) {
+		this.notificationGateway.emitToUser(userId, 'reminders_changed');
+	}
 
 	private async getReminderOrThrow(userId: string, id: string) {
 		const rem = await this.remindersRepo.findOne({ where: { id, userId } });
@@ -179,177 +181,6 @@ async processDueReminders(now: Date = new Date()) {
 
 	private ensureOwner(rem: Reminder, userId: string) {
 		if (rem.userId !== userId) throw new ForbiddenException('Forbidden');
-	}
-
-	private combineDateAndTime(dateStr: string, timeStr: string): Date {
-  const [hStr, mStr] = (timeStr || '09:00').split(':');
-  const h = Number(hStr || 9);
-  const m = Number(mStr || 0);
-
-  const [year, month, day] = dateStr.split('-').map(Number);
-  const d = new Date(year, month - 1, day, h, m, 0, 0);
-  return d;
-}
-
-	private getLocalStartDate(schedule: ReminderSchedule): string | null {
-		if (schedule.startDate) return schedule.startDate;
-		return null;
-	}
-
-	private formatLocalDate(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-	private computeNextOccurrence(rem: Reminder, from: Date): Date | null {
-		const s = rem.schedule;
-		const now = from;
-		const startDateStr = this.getLocalStartDate(s);
-		const times = (s.times || []).length ? [...s.times] : ['09:00'];
-
-		times.sort();
-
-		const endDateStr = s.endDate || null;
-		const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-
-		const isAfterEnd = (d: Date) => {
-			if (!endDateStr) return false;
-			const end = new Date(endDateStr + 'T23:59:59');
-			return d.getTime() > end.getTime();
-		};
-
-		const clampToStart = (d: Date) => {
-			if (!startDateStr) return d;
-			const start = new Date(startDateStr + 'T00:00:00');
-			if (d.getTime() < start.getTime()) return start;
-			return d;
-		};
-
-		const mode = s.mode;
-
-		// once
-		if (mode === ScheduleMode.ONCE) {
-			if (!startDateStr) return null;
-			const d = this.combineDateAndTime(startDateStr, times[0]);
-			if (d.getTime() < now.getTime()) {
-				return null; // once وعدّى – مش هيكرر
-			}
-			return d;
-		}
-
-		// daily
-		if (mode === ScheduleMode.DAILY) {
-			let base = clampToStart(today);
-			for (let i = 0; i < 366; i++) {
-				const day = new Date(base);
-				day.setDate(base.getDate() + i);
-				if (isAfterEnd(day)) return null;
-				for (const t of times) {
-					const dt = this.combineDateAndTime(this.formatLocalDate(day), t);
-					if (dt.getTime() >= now.getTime()) return dt;
-				}
-			}
-			return null;
-		}
-
-		// weekly
-		if (mode === ScheduleMode.WEEKLY) {
-			const daysOfWeek = s.daysOfWeek?.length ? s.daysOfWeek : ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
-			const map = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
-
-			let base = clampToStart(today);
-			for (let i = 0; i < 7 * 52; i++) {
-				const day = new Date(base);
-				day.setDate(base.getDate() + i);
-				if (isAfterEnd(day)) return null;
-				const code = map[day.getDay()];
-				if (!daysOfWeek.includes(code as any)) continue;
-				for (const t of times) {
-					const dt = this.combineDateAndTime(this.formatLocalDate(day), t);
-					if (dt.getTime() >= now.getTime()) return dt;
-				}
-			}
-			return null;
-		}
-
-		// monthly – على نفس يوم startDate أو نفس اليوم الحالي
-		if (mode === ScheduleMode.MONTHLY) {
-			const baseDay = startDateStr != null ? new Date(startDateStr + 'T00:00:00').getDate() : today.getDate();
-			let year = now.getFullYear();
-let month = now.getMonth();
-
-			for (let i = 0; i < 24; i++) {
-				const d = new Date(year, month, baseDay);
-				if (d.getTime() < now.getTime()) {
-					month++;
-					if (month > 11) {
-						month = 0;
-						year++;
-					}
-					continue;
-				}
-				if (isAfterEnd(d)) return null;
-				const dt = this.combineDateAndTime(d.toISOString().slice(0, 10), times[0]);
-				if (dt.getTime() >= now.getTime()) return dt;
-
-				month++;
-				if (month > 11) {
-					month = 0;
-					year++;
-				}
-			}
-			return null;
-		}
-
-		// interval – نبدأ من startDate/times[0] ونكرر حسب interval
-		if (mode === ScheduleMode.INTERVAL && s.interval) {
-			if (!startDateStr) return null;
-			const base = this.combineDateAndTime(startDateStr, times[0]);
-			if (base.getTime() > now.getTime()) return base;
-
-			let stepMs = 0;
-			const every = s.interval.every || 1;
-			switch (s.interval.unit) {
-				case IntervalUnit.MINUTE:
-					stepMs = every * 60_000;
-					break;
-				case IntervalUnit.HOUR:
-					stepMs = every * 60 * 60_000;
-					break;
-				case IntervalUnit.DAY:
-				default:
-					stepMs = every * 24 * 60 * 60_000;
-					break;
-			}
-
-			const maxLoops = 10000;
-			let candidate = base;
-			for (let i = 0; i < maxLoops; i++) {
-				if (candidate.getTime() >= now.getTime()) {
-					if (isAfterEnd(candidate)) return null;
-					return candidate;
-				}
-				candidate = new Date(candidate.getTime() + stepMs);
-			}
-			return null;
-		}
-
-		// PRAYER mode – هنا بنسيب الحساب للـ frontend أو لحقل reminderTime
-		if (mode === ScheduleMode.PRAYER && rem.reminderTime) {
-			if (rem.reminderTime.getTime() >= now.getTime()) {
-				return rem.reminderTime;
-			}
-			return null;
-		}
-
-		// fallback: daily
-		if (startDateStr) {
-			const d = this.combineDateAndTime(startDateStr, times[0]);
-			if (d.getTime() >= now.getTime()) return d;
-		}
-		return null;
 	}
 
 	async sendNow(userId: string, dto: any) {
@@ -464,28 +295,8 @@ let month = now.getMonth();
 		const due: Reminder[] = [];
 
 		for (const rem of active) {
-			try {
-				let next: Date | null = null;
-
-				// لو عندنا reminderTime، نستخدمه
-				if (rem.reminderTime) {
-					next = rem.reminderTime;
-				} else {
-					// احتياطًا: نحسب occurrence لو reminderTime فاضي
-					next = this.computeNextOccurrence(rem, now);
-				}
-
-				if (!next) continue;
-
-				const diff = next.getTime() - now.getTime();
-
-				// نفس منطق الـ window بتاع processDueReminders
-				if (diff >= -pastWindowMs && diff <= futureWindowMs) {
-					due.push(rem);
-				}
-			} catch (err) {
-				this.logger.error(`❌ [getDueRemindersForUser] Failed to process reminder ${rem.id}:`, err);
-			}
+			const diff = rem.reminderTime ? rem.reminderTime.getTime() - now.getTime() : NaN;
+			if (diff >= -pastWindowMs && diff <= futureWindowMs) due.push(rem);
 		}
 
 		// هنرجع الـ entities نفسها، والـ frontend يقدر يحولها بـ apiToUiReminder لو حب
@@ -511,6 +322,12 @@ let month = now.getMonth();
 	}
 
 	async create(userId: string, dto: any) {
+		// The app names its reminders itself, so one made offline can be sent again without a copy.
+		const id = isUUID(dto?.id) ? String(dto.id) : undefined;
+		if (id) {
+			const known = await this.remindersRepo.findOne({ where: { id } });
+			if (known) return this.update(userId, id, dto);
+		}
 		const schedule: ReminderSchedule = {
 			mode: dto.schedule.mode ?? ScheduleMode.DAILY,
 			times: dto.schedule.times ?? [],
@@ -525,6 +342,7 @@ let month = now.getMonth();
 		};
 
 		const rem = this.remindersRepo.create({
+			...(id ? { id } : {}),
 			userId,
 			type: dto.type ?? ReminderType.CUSTOM,
 			title: dto.title,
@@ -548,11 +366,12 @@ let month = now.getMonth();
 
 		// لو reminderTime مش مبعوت، نحاول نحسب أول occurrence
 		if (!rem.reminderTime) {
-			const next = this.computeNextOccurrence(rem, new Date());
-			rem.reminderTime = next;
+			rem.reminderTime = await this.nextFor(rem, new Date());
 		}
 
-		return this.remindersRepo.save(rem);
+		const saved = await this.remindersRepo.save(rem);
+		this.changed(userId);
+		return saved;
 	}
 
 	async update(userId: string, id: string, dto: any) {
@@ -593,17 +412,19 @@ let month = now.getMonth();
 			rem.reminderTime = dto.reminderTime ? new Date(dto.reminderTime) : null;
 		} else {
 			// إعادة حساب الـ reminderTime لو الجدول اتغيّر
-			const next = this.computeNextOccurrence(rem, new Date());
-			rem.reminderTime = next;
+			rem.reminderTime = await this.nextFor(rem, new Date());
 		}
 
-		return this.remindersRepo.save(rem);
+		const saved = await this.remindersRepo.save(rem);
+		this.changed(userId);
+		return saved;
 	}
 
 	async remove(userId: string, id: string) {
 		const rem = await this.getReminderOrThrow(userId, id);
 		this.ensureOwner(rem, userId);
 		await this.remindersRepo.remove(rem);
+		this.changed(userId);
 		return { ok: true };
 	}
 
@@ -611,38 +432,71 @@ let month = now.getMonth();
 		const rem = await this.getReminderOrThrow(userId, id);
 		this.ensureOwner(rem, userId);
 		rem.isActive = !rem.isActive;
-		return this.remindersRepo.save(rem);
+		if (rem.isActive) {
+			rem.isCompleted = false;
+			rem.reminderTime = await this.nextFor(rem, new Date());
+		}
+		const saved = await this.remindersRepo.save(rem);
+		this.changed(userId);
+		return saved;
 	}
 
-	async complete(userId: string, id: string) {
+	/**
+	 * Done for this time. Only a one-time reminder is finished by it; the others ring again.
+	 * `at` is when the user pressed it: the same press sent twice counts once.
+	 */
+	async complete(userId: string, id: string, at?: string) {
 		const rem = await this.getReminderOrThrow(userId, id);
 		this.ensureOwner(rem, userId);
-		rem.isCompleted = true;
+		const pressed = at && !Number.isNaN(Date.parse(at)) ? new Date(Math.min(Date.parse(at), Date.now())) : new Date();
+		const last = rem.metrics?.lastAckAt ? new Date(rem.metrics.lastAckAt).getTime() : 0;
+		if (at && last >= pressed.getTime()) return rem;
+
+		if (rem.schedule?.mode === ScheduleMode.ONCE) rem.isCompleted = true;
+		else if (rem.isActive) rem.reminderTime = await this.nextFor(rem, new Date());
 		rem.metrics = {
 			...rem.metrics,
 			doneCount: (rem.metrics?.doneCount ?? 0) + 1,
-			lastAckAt: new Date(),
+			lastAckAt: pressed,
 			streak: (rem.metrics?.streak ?? 0) + 1,
 			skipCount: rem.metrics?.skipCount ?? 0,
 		};
-		return this.remindersRepo.save(rem);
+		const saved = await this.remindersRepo.save(rem);
+		this.changed(userId);
+		return saved;
 	}
 
-	async snooze(userId: string, id: string, minutes: number) {
-		if (!Number.isFinite(minutes) || minutes <= 0) {
+	/** `until` is for a snooze that was pressed offline: the time it asked for may be near or gone. */
+	async snooze(userId: string, id: string, minutes: number, until?: string) {
+		const wanted = until ? Date.parse(until) : NaN;
+		if (Number.isNaN(wanted) && (!Number.isFinite(minutes) || minutes <= 0)) {
 			throw new BadRequestException('minutes must be > 0');
 		}
 		const rem = await this.getReminderOrThrow(userId, id);
 		this.ensureOwner(rem, userId);
 
-		const base = new Date();
-		const next = new Date(base.getTime() + minutes * 60_000);
-		rem.reminderTime = next;
+		const next = Number.isNaN(wanted) ? Date.now() + minutes * 60_000 : wanted;
+		if (next <= Date.now()) return rem;
+		if (rem.reminderTime?.getTime() === next) return rem;
+		rem.isActive = true;
+		rem.isCompleted = false;
+		rem.reminderTime = new Date(next);
 		rem.metrics = {
 			...rem.metrics,
 			skipCount: (rem.metrics?.skipCount ?? 0) + 1,
 		};
-		return this.remindersRepo.save(rem);
+		const saved = await this.remindersRepo.save(rem);
+		this.changed(userId);
+		return saved;
+	}
+
+	/** "HH:MM" of each prayer by day, so the phone can ring without network. */
+	async prayerTimes(userId: string) {
+		const s = await this.getUserSettings(userId);
+		const table = await this.prayers.table(s.city, s.country, new Date());
+		const names = ['Fajr', 'Sunrise', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
+		const days = Object.entries(table).map(([day, t]) => [day, Object.fromEntries(names.filter(n => t[n]).map(n => [n, String(t[n]).slice(0, 5)]))]);
+		return { city: s.city, country: s.country, days: Object.fromEntries(days) };
 	}
 
 	async getUserSettings(userId: string) {
@@ -665,8 +519,20 @@ let month = now.getMonth();
 
 	async updateUserSettings(userId: string, patch: any) {
 		const s = await this.getUserSettings(userId);
-		Object.assign(s, patch || {});
-		return this.settingsRepo.save(s);
+		const before = `${s.timezone}|${s.city}|${s.country}`;
+		Object.assign(s, patch || {}, { id: s.id, userId });
+		if (!isTimeZone(s.timezone)) s.timezone = before.split('|')[0];
+		const saved = await this.settingsRepo.save(s);
+		// "9 in the morning" is another moment in another zone.
+		if (`${saved.timezone}|${saved.city}|${saved.country}` !== before) {
+			const now = new Date();
+			for (const rem of await this.remindersRepo.find({ where: { userId, isActive: true, isCompleted: false } })) {
+				const next = await this.nextFor(rem, now);
+				if (next?.getTime() !== rem.reminderTime?.getTime()) await this.remindersRepo.update(rem.id, { reminderTime: next });
+			}
+			this.changed(userId);
+		}
+		return saved;
 	}
 
 	getVapidPublicKey() {

@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import { NutritionService, PERSONAL_MEAL_PLAN_SCHEMA_STATEMENTS } from './nutrition.service';
+import { MEAL_LOG_DAY_STATEMENTS, NutritionService, PERSONAL_MEAL_PLAN_SCHEMA_STATEMENTS } from './nutrition.service';
 
 /** Coach edits a shared meal plan for one person only. */
 
@@ -42,7 +42,7 @@ describe('coach edits a shared meal plan for one person', () => {
 	it('adds the two columns at boot', async () => {
 		const { svc, dataSource } = setup({ people: {}, plans: {} });
 		await svc.onModuleInit();
-		expect(dataSource.query.mock.calls.map(c => c[0])).toEqual(PERSONAL_MEAL_PLAN_SCHEMA_STATEMENTS);
+		expect(dataSource.query.mock.calls.map(c => c[0])).toEqual([...PERSONAL_MEAL_PLAN_SCHEMA_STATEMENTS, ...MEAL_LOG_DAY_STATEMENTS]);
 	});
 
 	it('first save makes that person their own version; the others stay on the shared plan', async () => {

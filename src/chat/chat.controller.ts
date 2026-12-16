@@ -29,6 +29,11 @@ export class ChatController {
     return this.chatService.getUserConversations(req.user.id, page, limit);
   }
 
+  @Get('recent')
+  async getRecentMessages(@Req() req: any, @Query('ids') ids: string = '', @Query('limit') limit: number = 30) {
+    return this.chatService.recentMessages(req.user.id, String(ids).split(','), Number(limit));
+  }
+
   @Get('conversations/:id/messages')
   async getConversationMessages(@Req() req: any, @Param('id') id: string, @Query('page') page: number = 1, @Query('limit') limit: number = 50) {
     return this.chatService.getConversationMessages(id, req.user.id, page, limit);

@@ -91,3 +91,21 @@ it('registers PUT /auth/profile/:id once, so no unguarded duplicate can shadow i
 	);
 	expect(handlers).toEqual(['updateProfile']);
 });
+
+describe('birth date', () => {
+	const save = async (birthDate: unknown) => {
+		const { controller, find } = setup();
+		await controller.updateProfile(client.id, { birthDate }, { user: client });
+		return find(client.id).birthDate;
+	};
+
+	it('is saved, and can be emptied', async () => {
+		expect(await save('1995-04-30')).toBe('1995-04-30');
+		expect(await save('1995-04-30T00:00:00.000Z')).toBe('1995-04-30');
+		expect(await save('')).toBeNull();
+	});
+
+	it.each(['1995-02-30', 'soon', '2999-01-01', 42])('refuses %s', async value => {
+		await expect(save(value)).rejects.toThrow('Invalid birth date');
+	});
+});

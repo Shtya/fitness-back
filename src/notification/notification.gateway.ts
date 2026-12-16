@@ -79,6 +79,11 @@ export class NotificationGateway implements OnGatewayConnection, OnGatewayDiscon
     this.server.to(`user_${userId}`).emit('notification', notification);
   }
 
+  /** For the user's other devices: something was read or changed elsewhere. */
+  emitToUser(userId: string, event: string, payload: unknown = {}) {
+    this.server?.to(`user_${userId}`).emit(event, payload);
+  }
+
   broadcastAdmin(notification: Notification) {
     this.server.emit('notification_admin', notification);
   }

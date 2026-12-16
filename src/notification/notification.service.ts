@@ -4,9 +4,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { FindOptionsWhere, Repository } from 'typeorm';
 import { Notification, NotificationAudience, NotificationType, User, UserRole } from 'entities/global.entity';
 import { NotificationGateway } from './notification.gateway';
-import { ExpoPushService } from './expo-push.service';
-import { BadgeService } from './badge.service';
-import { NOTIFICATION_CHANNELS } from './notification-channels';
+import { PushDeliveryService } from './push-delivery.service';
 import { WebPushService } from './web-push.service';
 import { parsePagination } from 'common/pagination';
 
@@ -27,58 +25,22 @@ export class NotificationService {
 		private readonly userRepo: Repository<User>,
 
 		private readonly gateway: NotificationGateway,
-		private readonly expoPushService: ExpoPushService,
-		private readonly badgeService: BadgeService,
+		private readonly pushDelivery: PushDeliveryService,
 		private readonly webPushService: WebPushService,
 	) { }
 
-	async registerExpoPushToken(userId: string, token: string) {
-		if (!token || typeof token !== 'string') {
+	async registerExpoPushToken(userId: string, token: string, info: { platform?: string; locale?: string; channelVariants?: boolean } = {}) {
+		if (!token || typeof token !== 'string' || token.length > 255) {
 			throw new BadRequestException('Invalid Expo push token');
 		}
-
-		const user = await this.userRepo.findOne({ where: { id: userId } });
-		if (!user) throw new NotFoundException('User not found');
-
-		const existing = user.expoPushTokens ?? [];
-
-		if (!existing.includes(token)) {
-			user.expoPushTokens = [...existing, token];
-			await this.userRepo.save(user);
-		}
-
+		await this.pushDelivery.register(userId, token, info);
 		return { ok: true };
 	}
 
 	async unregisterExpoPushToken(userId: string, token: string) {
-		const user = await this.userRepo.findOne({ where: { id: userId } });
-		if (!user) throw new NotFoundException('User not found');
-
-		const existing = user.expoPushTokens ?? [];
-		user.expoPushTokens = existing.filter(t => t !== token);
-
-		await this.userRepo.save(user);
-
+		if (token) await this.pushDelivery.dropTokens([token], userId);
 		return { ok: true };
 	}
-
-	/** Drop Expo tokens that tickets marked DeviceNotRegistered / InvalidCredentials. */
-	async pruneDeadExpoPushTokens(userId: string, deadTokens: string[]) {
-		if (!userId || !deadTokens?.length) return { removed: 0 };
-		const user = await this.userRepo.findOne({ where: { id: userId } });
-		if (!user) return { removed: 0 };
-
-		const dead = new Set(deadTokens.filter(Boolean));
-		const before = user.expoPushTokens ?? [];
-		const next = before.filter(t => !dead.has(t));
-		if (next.length === before.length) return { removed: 0 };
-
-		user.expoPushTokens = next;
-		await this.userRepo.save(user);
-		this.logger.warn(`[ExpoPush] Pruned ${before.length - next.length} dead token(s) for user ${userId}`);
-		return { removed: before.length - next.length };
-	}
-
 
 	async create(opts: {
 		type: NotificationType;
@@ -109,9 +71,15 @@ export class NotificationService {
 
 		// Send Expo push notification if recipient has registered tokens
 		if (opts.userId) {
-			this.sendExpoPushToUser(opts.userId, opts.title, opts.message || opts.title, opts.data || {}).catch(
-				e => this.logger.error('[ExpoPush] create() push failed', e),
-			);
+			this.pushDelivery
+				.send(opts.userId, {
+					kind: 'inbox',
+					title: opts.title,
+					body: opts.message || opts.title,
+					data: { ...(opts.data || {}), notificationId: saved.id, notificationType: saved.type },
+					tag: `inbox_${saved.id}`,
+				})
+				.catch(e => this.logger.error('[ExpoPush] create() push failed', e));
 			if (opts.type === NotificationType.WHATSAPP_MESSAGE) {
 				const data = opts.data || {};
 				this.webPushService
@@ -142,22 +110,6 @@ export class NotificationService {
 		}
 
 		return saved;
-	}
-
-	private async sendExpoPushToUser(userId: string, title: string, body: string, data: Record<string, any>) {
-		const user = await this.userRepo.findOne({ where: { id: userId }, select: ['id', 'expoPushTokens'] as any });
-		const tokens: string[] = (user as any)?.expoPushTokens ?? [];
-		if (!tokens.length) return;
-		const result = await this.expoPushService.sendToTokens(tokens, {
-			title,
-			body,
-			data,
-			badge: await this.badgeService.getTotalBadge(userId),
-			channelId: NOTIFICATION_CHANNELS.DEFAULT,
-		});
-		if (result.deadTokens?.length) {
-			await this.pruneDeadExpoPushTokens(userId, result.deadTokens);
-		}
 	}
 
 	private isAr(locale?: string) {
@@ -319,8 +271,17 @@ export class NotificationService {
 		};
 	}
 
-	async markRead(id: number) {
-		await this.repo.update(id, { isRead: true });
+	/** Only the owner can mark a notification read; someone else's id is "not found". */
+	async markRead(id: number, userId: string) {
+		if (!Number.isInteger(id)) throw new NotFoundException('Notification not found');
+		const res = await this.repo
+			.createQueryBuilder()
+			.update(Notification)
+			.set({ isRead: true })
+			.where('id = :id AND user_id = :userId', { id, userId })
+			.execute();
+		if (!res.affected) throw new NotFoundException('Notification not found');
+		this.gateway.emitToUser(userId, 'notifications_read', { id });
 		return { id, isRead: true };
 	}
 
@@ -332,14 +293,20 @@ export class NotificationService {
 		return { count };
 	}
 
-	// Fixed: always require userId to avoid wiping all notifications system-wide
-	async markAllRead(userId: string) {
-		await this.repo
+	/**
+	 * Fixed: always require userId to avoid wiping all notifications system-wide.
+	 * `before` keeps what arrived after the user pressed the button (the phone may send it later).
+	 */
+	async markAllRead(userId: string, before?: string) {
+		const until = before ? new Date(before) : null;
+		const query = this.repo
 			.createQueryBuilder()
 			.update(Notification)
 			.set({ isRead: true })
-			.where('user_id = :userId', { userId })
-			.execute();
+			.where('user_id = :userId AND "isRead" = false', { userId });
+		if (until && !Number.isNaN(until.getTime())) query.andWhere('created_at <= :until', { until });
+		await query.execute();
+		this.gateway.emitToUser(userId, 'notifications_read', { before: until ?? new Date() });
 
 		return { ok: true };
 	}

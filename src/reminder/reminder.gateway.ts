@@ -95,6 +95,7 @@ export class ReminderGateway implements OnGatewayConnection, OnGatewayDisconnect
 				schedule: reminder.schedule || {},
 				type: reminder.type || 'custom',
 				priority: reminder.priority || 'normal',
+				at: reminder.at,
 				timestamp: new Date().toISOString(),
 			};
 

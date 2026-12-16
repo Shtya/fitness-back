@@ -8,7 +8,8 @@ import { In, Repository } from 'typeorm';
 import { User } from 'entities/global.entity';
 import { ChatConversation, ChatMessage, ChatParticipant } from 'entities/global.entity';
 import { ChatPushService } from './chat-push.service';
-import { BadgeService } from '../notification/badge.service';
+import { withoutPrivateFields } from './chat-fields';
+import { isUUID } from 'class-validator';
 import { corsOriginDelegate } from 'common/cors-origin';
 
 @WebSocketGateway({
@@ -28,25 +29,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 	  constructor(
     private jwtService: JwtService,
     private chatPushService: ChatPushService,
-    private badgeService: BadgeService,
     @InjectRepository(User) private userRepo: Repository<User>,
     @InjectRepository(ChatConversation) private conversationRepo: Repository<ChatConversation>,
     @InjectRepository(ChatMessage) private messageRepo: Repository<ChatMessage>,
     @InjectRepository(ChatParticipant) private participantRepo: Repository<ChatParticipant>,
   ) {}
-
-	  private buildPushBody(message: ChatMessage, receiverSettings?: any) {
-    if (!receiverSettings?.showPreview) return 'New message';
-
-    if (message.messageType === 'text') return message.content || 'New message';
-    if (message.messageType === 'image') return 'Photo';
-    if (message.messageType === 'video') return 'Video';
-    if (message.messageType === 'file') return 'File';
-    if (message.messageType === 'voice') return 'Voice message';
-
-    return 'New message';
-  }
-
 
 	async handleConnection(client: Socket) {
 		try {
@@ -152,6 +139,10 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
 	@SubscribeMessage('join_conversation')
 	async handleJoinConversation(client: Socket, conversationId: string) {
+		const userId = client.data?.userId;
+		if (!userId || !isUUID(conversationId)) return;
+		const member = await this.participantRepo.findOne({ where: { conversation: { id: conversationId }, user: { id: userId }, isActive: true } });
+		if (!member) return;
 		client.join(`conversation_${conversationId}`);
 	}
 
@@ -181,10 +172,17 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 	) {
 		try {
 			const token = client.handshake.auth.token;
-			const decoded = this.jwtService.verify(token, { secret: process.env.JWT_SECRET! });
+			let decoded: { id: string };
+			try {
+				decoded = this.jwtService.verify(token, { secret: process.env.JWT_SECRET! });
+			} catch {
+				// The session ended while the connection stayed open: the app renews it and sends again.
+				client.emit('message_error', { tempId: payload.tempId, error: 'Session expired' });
+				return { ok: false, code: 'auth' };
+			}
 			const user = await this.userRepo.findOne({ where: { id: decoded.id } });
 
-			if (!user) return;
+			if (!user) return { ok: false, code: 'forbidden' };
 
 			// Check if user is participant of conversation
 			const participant = await this.participantRepo.findOne({
@@ -195,16 +193,28 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 				},
 			});
 
-			if (!participant) return;
+			if (!participant) {
+				client.emit('message_error', { tempId: payload.tempId, error: 'Not a participant' });
+				return { ok: false, code: 'forbidden' };
+			}
+
+			// Sent before, and only the answer was lost: say so again instead of saving a copy.
+			const clientId = payload.tempId ? String(payload.tempId).slice(0, 64) : null;
+			const sentBefore = clientId ? await this.findSent(user.id, clientId) : null;
+			if (sentBefore) {
+				client.emit('new_message', this.forClients(sentBefore, payload.tempId));
+				return { ok: true, message: this.forClients(sentBefore, payload.tempId) };
+			}
 
 			// Create and save message
 			const message = this.messageRepo.create({
 				conversation: { id: payload.conversationId },
-				sender: user,
+				sender: { id: user.id },
 				content: payload.content ?? null,
 				messageType: payload.messageType || 'text',
 				attachments: payload.attachments?.length ? payload.attachments : null,
 				replyTo: payload.replyToId ? { id: payload.replyToId } : null,
+				clientId,
 			});
 
 			const savedMessage = await this.messageRepo.save(message);
@@ -220,73 +230,23 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 				relations: ['sender', 'conversation', 'replyTo', 'replyTo.sender'],
 			});
 
-			// Prepare message for emission
-			const messageToEmit = {
-				...messageWithRelations,
-				tempId: payload.tempId,
-				conversation: {
-					id: messageWithRelations.conversation.id,
-				},
-				attachments: messageWithRelations.attachments || [],
-			};
+			const messageToEmit = this.forClients(messageWithRelations, payload.tempId);
 
-			// Emit to all participants in the conversation
-			this.server.to(`conversation_${payload.conversationId}`).emit('new_message', messageToEmit);
-
-			// Update conversation list for all participants
 			const participants = await this.participantRepo.find({
 				where: { conversation: { id: payload.conversationId }, isActive: true },
 				relations: ['user'],
 			});
 
-			      // Emit conversation update to all participants + Expo push for receivers
-      for (const participant of participants) {
-        const updatedConvo = await this.getConversationWithUnreadCount(
-          payload.conversationId,
-          participant.user.id,
-        );
+			// A conversation that started after they connected is not among their rooms yet.
+			const room = `conversation_${payload.conversationId}`;
+			for (const p of participants) this.server.in(`user_${p.user.id}`).socketsJoin(room);
 
-        this.emitToUserSockets(participant.user.id, 'conversation_updated', updatedConvo);
+			// Emit to all participants in the conversation
+			this.server.to(room).emit('new_message', messageToEmit);
 
-        if (participant.user.id === user.id) continue;
-
-        const receiver = await this.userRepo.findOne({
-          where: { id: participant.user.id },
-          select: ['id', 'name', 'email', 'expoPushTokens', 'chatSettings'],
-        });
-
-        const tokens = receiver?.expoPushTokens || [];
-        const settings: any = receiver?.chatSettings || {};
-
-        // Always attempt push for reliability when app is backgrounded but socket still "online".
-        // Clients suppress chat banners while AppState === active.
-        if (settings?.notificationsEnabled !== false && tokens.length) {
-          // The receiver's JS is not running when the app is killed, so the icon
-          // badge can only come from the payload — send the absolute total.
-          const badge = settings?.badge === false ? 0 : await this.badgeService.getTotalBadge(participant.user.id);
-
-          const deadTokens = await this.chatPushService.sendPushNotifications(tokens, {
-            title: user.name || user.email || 'New message',
-            body: this.buildPushBody(savedMessage as any, settings),
-            data: {
-              conversationId: payload.conversationId,
-              senderId: user.id,
-              messageId: savedMessage.id,
-              type: 'chat_message',
-              showPreview: settings?.showPreview ?? true,
-            },
-            sound: settings?.sound === false ? null : 'default',
-            badge,
-          });
-
-          if (deadTokens?.length) {
-            const next = (receiver.expoPushTokens || []).filter((t) => !deadTokens.includes(t));
-            if (next.length !== (receiver.expoPushTokens || []).length) {
-              await this.userRepo.update(receiver.id, { expoPushTokens: next });
-            }
-          }
-        }
-      }
+			// The sender has the answer now; lists and phones are told after it.
+			void this.tellParticipants(payload.conversationId, savedMessage, user, participants).catch(e => console.error('Error after message:', e));
+			return { ok: true, message: messageToEmit };
 		} catch (error) {
 			console.error('Error sending message:', error);
 			// Emit error back to sender
@@ -294,6 +254,26 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 				tempId: payload.tempId,
 				error: 'Failed to send message',
 			});
+			return { ok: false, code: 'failed' };
+		}
+	}
+
+	private findSent(senderId: string, clientId: string) {
+		return this.messageRepo.findOne({
+			where: { sender: { id: senderId }, clientId },
+			relations: ['sender', 'conversation', 'replyTo', 'replyTo.sender'],
+		});
+	}
+
+	private forClients(message: ChatMessage, tempId?: string) {
+		return withoutPrivateFields({ ...message, tempId, conversation: { id: message.conversation.id }, attachments: message.attachments || [] });
+	}
+
+	/** The conversation lists of everyone in it, and a push for those who did not write it. */
+	private async tellParticipants(conversationId: string, message: ChatMessage, sender: User, participants: ChatParticipant[]) {
+		for (const { user } of participants) {
+			this.emitToUserSockets(user.id, 'conversation_updated', await this.getConversationWithUnreadCount(conversationId, user.id));
+			if (user.id !== sender.id) await this.chatPushService.messageSent(conversationId, message, sender, user);
 		}
 	}
 
@@ -335,11 +315,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 			unreadCount = await this.messageRepo.createQueryBuilder('message').where('message.conversationId = :conversationId', { conversationId }).andWhere('message.senderId != :userId', { userId }).andWhere('message.isDeleted = false').getCount();
 		}
 
-		return {
+		return withoutPrivateFields({
 			...conversation,
 			lastMessage,
 			unreadCount,
-		};
+		});
 	}
 
 	@SubscribeMessage('typing_start')
@@ -351,6 +331,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
 			if (!user) return;
 
+			if (!client.rooms.has(`conversation_${conversationId}`)) return;
 			client.to(`conversation_${conversationId}`).emit('user_typing', {
 				conversationId,
 				userId: user.id,
@@ -371,6 +352,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
 			if (!user) return;
 
+			if (!client.rooms.has(`conversation_${conversationId}`)) return;
 			client.to(`conversation_${conversationId}`).emit('user_typing', {
 				conversationId,
 				userId: user.id,
@@ -382,9 +364,15 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 		}
 	}
 
+	/** `upTo` is the newest message the reader saw, for a "read" that is sent later than it happened. */
 	@SubscribeMessage('mark_as_read')
-	async handleMarkAsRead(client: Socket, conversationId: string) {
+	async handleMarkAsRead(client: Socket, payload: string | { conversationId: string; upTo?: string }) {
 		try {
+			const conversationId = typeof payload === 'string' ? payload : payload?.conversationId;
+			if (!isUUID(conversationId)) return { ok: false, code: 'forbidden' };
+			const seen = typeof payload === 'object' ? new Date(payload.upTo ?? NaN).getTime() : NaN;
+			// Messages are saved to the microsecond, and the app only knows the millisecond.
+			const readAt = new Date(Number.isNaN(seen) ? Date.now() : Math.min(Date.now(), seen + 1));
 			const token = client.handshake.auth.token;
 			const decoded = this.jwtService.verify(token, { secret: process.env.JWT_SECRET! });
 			const user = await this.userRepo.findOne({ where: { id: decoded.id } });
@@ -392,7 +380,9 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 			if (!user) return;
 
 			// Update last read time
-			await this.participantRepo.update({ conversation: { id: conversationId }, user: { id: user.id } }, { lastReadAt: new Date() });
+			const member = await this.participantRepo.findOne({ where: { conversation: { id: conversationId }, user: { id: user.id }, isActive: true } });
+			if (!member) return { ok: false, code: 'forbidden' };
+			if (!member.lastReadAt || member.lastReadAt < readAt) await this.participantRepo.update(member.id, { lastReadAt: readAt });
 
 			// Mark messages as read
 			await this.messageRepo
@@ -402,6 +392,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 				.where('conversationId = :conversationId', { conversationId })
 				.andWhere('senderId != :userId', { userId: user.id })
 				.andWhere('readBy IS NULL') // ✅ مفيش JSON ولا @>
+				.andWhere('created_at <= :readAt', { readAt })
 				.execute();
 
 			// Notify others in conversation
@@ -413,9 +404,12 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
 			// Update conversation unread count for user
 			const updatedConvo = await this.getConversationWithUnreadCount(conversationId, user.id);
-			client.emit('conversation_updated', updatedConvo);
+			// On the user's other devices too, so their badges follow.
+			this.emitToUserSockets(user.id, 'conversation_updated', updatedConvo);
+			return { ok: true };
 		} catch (error) {
 			console.error('Error marking messages as read:', error);
+			return { ok: false, code: 'failed' };
 		}
 	}
 }

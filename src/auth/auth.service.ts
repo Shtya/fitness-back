@@ -20,6 +20,14 @@ type ProfileActor = { id: string; role: UserRole; adminId?: string | null; coach
 /** Hash of a random value nobody knows, same cost as real ones. Compared when the account does not exist. */
 const ABSENT_USER_HASH = '$2b$12$fQcNEyAfGpUAwcY0admJQOw2L3Yjqn.x028E.HQVWwn42M9wdGq1e';
 
+/** Nullable columns that point at a user without an ON DELETE rule (table, column). */
+const DELETED_USER_REFERENCES: ReadonlyArray<[string, string]> = [
+	['chat_conversations', 'createdById'],
+	['weekly_reports', 'reviewedById'],
+	['food_suggestions', 'reviewedById'],
+	['form_submission', 'assignedToId'],
+];
+
 @Injectable()
 export class AuthService {
 	constructor(
@@ -307,7 +315,14 @@ export class AuthService {
 			if (!Number.isFinite(n) || n < min || n > max) throw new BadRequestException(`${field} must be between ${min} and ${max}`);
 			return field === 'defaultRestSeconds' ? Math.round(n) : n;
 		}
-		if ((field === 'gender' || field === 'activityLevel') && value === '') return null;
+		if ((field === 'gender' || field === 'activityLevel' || field === 'birthDate') && value === '') return null;
+		if (field === 'birthDate' && value !== null) {
+			const day = String(value).slice(0, 10);
+			const date = new Date(`${day}T00:00:00Z`);
+			const real = /^\d{4}-\d{2}-\d{2}$/.test(day) && !Number.isNaN(date.getTime()) && date.toISOString().startsWith(day);
+			if (!real || day < '1900-01-01' || date.getTime() > Date.now() + 86400000) throw new BadRequestException('Invalid birth date');
+			return day;
+		}
 		if (field === 'name' && !String(value ?? '').trim()) throw new BadRequestException('Name is required');
 		if (field === 'gender' && value !== null && !['male', 'female'].includes(String(value))) throw new BadRequestException('Invalid gender');
 		if (field === 'activityLevel' && value !== null && !['sedentary', 'light', 'moderate', 'active', 'very_active', 'athlete'].includes(String(value))) throw new BadRequestException('Invalid activity level');
@@ -338,7 +353,7 @@ export class AuthService {
 		this.assertCanEditProfile(user, actor);
 
 		// Only allow updating specific fields. Membership is set by staff, not by the client.
-		const allowedFields = ['name', 'phone', 'gender', 'defaultRestSeconds', 'FiberTarget', 'caloriesTarget', 'proteinPerDay', 'carbsPerDay', 'fatsPerDay', 'activityLevel', 'notes'];
+		const allowedFields = ['name', 'phone', 'gender', 'birthDate', 'defaultRestSeconds', 'FiberTarget', 'caloriesTarget', 'proteinPerDay', 'carbsPerDay', 'fatsPerDay', 'activityLevel', 'notes'];
 		if (actor?.role !== UserRole.CLIENT) allowedFields.push('membership');
 
 		allowedFields.forEach(field => {
@@ -1266,7 +1281,14 @@ export class AuthService {
 	async deleteUser(userId: string) {
 		const user = await this.userRepo.findOne({ where: { id: userId } });
 		if (!user) throw new NotFoundException('User not found');
-		await this.userRepo.remove(user);
+		await this.userRepo.manager.transaction(async manager => {
+			// These rows only record who created or reviewed something and belong to other people too.
+			// Their foreign keys have no ON DELETE rule, so they would block the deletion: clear the reference instead.
+			for (const [table, column] of DELETED_USER_REFERENCES) {
+				await manager.query(`UPDATE "${table}" SET "${column}" = NULL WHERE "${column}" = $1`, [userId]);
+			}
+			await manager.remove(user);
+		});
 		return { message: 'User deleted' };
 	}
 

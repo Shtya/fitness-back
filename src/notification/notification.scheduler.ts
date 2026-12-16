@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { PushDeliveryService } from './push-delivery.service';
 import { NotificationService } from './notification.service';
 import { NotificationAudience, User } from 'entities/global.entity';
 
@@ -10,6 +11,7 @@ export class NotificationScheduler {
 	constructor(
 		@InjectRepository(User) private readonly userRepo: Repository<User>,
 		private readonly notificationService: NotificationService,
+		private readonly pushDelivery: PushDeliveryService,
 	) {}
 
 	@Cron('0 8 * * *')
@@ -24,8 +26,6 @@ export class NotificationScheduler {
 		});
 
 		for (const u of users) {
-			const locale = 'en';
-
 			if (u.birthDate) {
 				const b = new Date(u.birthDate);
 				const bmm = String(b.getMonth() + 1).padStart(2, '0');
@@ -33,7 +33,7 @@ export class NotificationScheduler {
 				if (bmm === mm && bdd === dd) {
 					await this.notificationService.createEvent({
 						event: 'birthday',
-						locale,
+						locale: await this.pushDelivery.localeOf(u.id),
 						payload: { userName: u.name, userId: u.id, dayKey: todayDate },
 						audience: NotificationAudience.USER,
 						userId: u.id,
@@ -45,7 +45,7 @@ export class NotificationScheduler {
 				if (u.adminId) {
 					await this.notificationService.createEvent({
 						event: 'subscription_ended',
-						locale,
+						locale: await this.pushDelivery.localeOf(u.adminId),
 						payload: { userName: u.name, userId: u.id, dayKey: todayDate },
 						audience: NotificationAudience.USER,
 						userId: u.adminId,
@@ -54,7 +54,7 @@ export class NotificationScheduler {
 				if (u.coachId) {
 					await this.notificationService.createEvent({
 						event: 'subscription_ended',
-						locale,
+						locale: await this.pushDelivery.localeOf(u.coachId),
 						payload: { userName: u.name, userId: u.id, dayKey: todayDate },
 						audience: NotificationAudience.USER,
 						userId: u.coachId,

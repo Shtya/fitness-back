@@ -26,6 +26,10 @@ function setup() {
 		save: jest.fn(async (u: any) => u),
 		remove: jest.fn(async (u: any) => users.splice(users.indexOf(u), 1)),
 	};
+	// deleteUser clears references and removes the user in one transaction.
+	(userRepo as any).manager = {
+		transaction: jest.fn(async (work: any) => work({ query: jest.fn(async () => undefined), remove: userRepo.remove })),
+	};
 	const none = {} as any;
 	const service = new AuthService(userRepo as any, none, none, none, none, none, none, none, none);
 	const as = (id: string) => ({ user: find(id) });

@@ -3,6 +3,14 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ChatMessage, ChatParticipant, Notification } from 'entities/global.entity';
 
+/** Conversations with someone the user blocked do not show in the app. */
+export const NOT_BLOCKED = `NOT EXISTS (
+  SELECT 1 FROM chat_participants bp
+  JOIN users me ON me.id = :userId
+  WHERE bp."conversationId" = c.id AND bp."userId" <> me.id
+    AND COALESCE(me."chatSettings"->'blockedUserIds', '[]'::jsonb) @> to_jsonb(bp."userId"::text)
+)`;
+
 /**
  * Single source of truth for the app-icon badge number.
  *
@@ -45,6 +53,8 @@ export class BadgeService {
         )
         .where('m.isDeleted = false')
         .andWhere('m.senderId != :userId', { userId })
+        // Their messages are hidden in the app, so they must not count either.
+        .andWhere(NOT_BLOCKED, { userId })
         .andWhere('(p.lastReadAt IS NULL OR m.created_at > p.lastReadAt)')
         .getRawOne<{ unread: string }>();
 

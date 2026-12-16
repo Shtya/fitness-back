@@ -67,6 +67,7 @@ export const NAV_MENU_KEYS = [
   'WeeklyReport',
   'MyRecipes',
   'MyReminders',
+  'MyWallet',
 ] as const;
 /** Profile holds privacy, terms and account deletion, which the stores require to stay reachable. */
 export const NAV_ALWAYS_VISIBLE = ['MyProfile'] as const;

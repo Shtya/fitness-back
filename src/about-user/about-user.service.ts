@@ -4,7 +4,8 @@ import { User, ExercisePlan, ExercisePlanDay, ExercisePlanDayExercise,  ChatMess
 import { MealPlan, MealPlanDay, Meal, MealItem, Supplement, MealPlanAssignment, MealLog, MealLogItem, ExtraFood, SupplementLog,} from "entities/meal_plans.entity";
 import { BodyMeasurement, ProgressPhoto } from 'entities/profile.entity';
 import { WeeklyReport } from 'entities/weekly-report.entity';
-import { Between, FindOptionsWhere, MoreThanOrEqual, LessThanOrEqual, Repository } from 'typeorm';
+import { Between, FindOptionsWhere, IsNull, MoreThanOrEqual, LessThanOrEqual, Repository } from 'typeorm';
+import { dayBounds, dayIn, isYmd, validTimezone } from 'common/zoned-day';
 import { parsePagination } from 'common/pagination';
 
 type DateRange = { from?: string; to?: string };
@@ -167,11 +168,17 @@ export class AboutUserService {
   /* ----------------------------- meal logs (daily) ----------------------------- */
   async listMealLogsForDay(userId: string, dayISO?: string) {
     await this.ensureUser(userId);
-    const where: FindOptionsWhere<MealLog> = { userId };
+    let where: FindOptionsWhere<MealLog> | FindOptionsWhere<MealLog>[] = { userId };
     if (dayISO) {
-      const start = new Date(`${dayISO}T00:00:00.000Z`);
-      const end = new Date(`${dayISO}T23:59:59.999Z`);
-      (where as any).eatenAt = Between(start, end);
+      // The person's own day, as the nutrition screens count it (their timezone, Cairo by default).
+      const rows = await this.mealLogs.manager.query('SELECT timezone FROM reminder_user_settings WHERE "userId" = $1 LIMIT 1', [userId]).catch(() => []);
+      const timezone = validTimezone(rows?.[0]?.timezone);
+      const day = isYmd(dayISO) ? dayISO : dayIn(dayISO, timezone);
+      const { start, end } = dayBounds(day, timezone);
+      where = [
+        { userId, date: day } as any,
+        { userId, date: IsNull(), eatenAt: Between(start, end) } as any,
+      ];
     }
     const logs = await this.mealLogs.find({
       where,

@@ -4,6 +4,10 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { User, UserRole, Feedback, FeedbackType, FeedbackStatus } from 'entities/global.entity';
 import { ChatConversation, ChatMessage, ChatParticipant } from 'entities/global.entity';
+import { PushDeliveryService } from '../notification/push-delivery.service';
+import { NOT_BLOCKED } from '../notification/badge.service';
+import { withoutPrivateFields } from './chat-fields';
+import { isUUID } from 'class-validator';
 
 
 const DEFAULT_CHAT_SETTINGS = {
@@ -15,6 +19,7 @@ const DEFAULT_CHAT_SETTINGS = {
 	backgroundOnly: false,
 	groupByConversation: true,
 	blockedUserIds: [] as string[],
+	mutedConversationIds: [] as string[],
 };
 
 const CHAT_USER_SELECT: (keyof User)[] = ['id', 'name', 'email', 'phone', 'role', 'status', 'coachId', 'adminId'];
@@ -28,28 +33,17 @@ export class ChatService {
 		@InjectRepository(ChatParticipant) private participantRepo: Repository<ChatParticipant>,
 		@InjectRepository(User) private userRepo: Repository<User>,
 		@InjectRepository(Feedback) private feedbackRepo: Repository<Feedback>,
+		private readonly pushDelivery: PushDeliveryService,
 	) { }
 
 
 	async registerExpoPushToken(userId: string, expoPushToken: string) {
-		const user = await this.userRepo.findOne({ where: { id: userId } });
-		if (!user) throw new NotFoundException('User not found');
-
-		const current = Array.isArray(user.expoPushTokens) ? user.expoPushTokens : [];
-		const next = Array.from(new Set([...current, expoPushToken]));
-
-		await this.userRepo.update(userId, { expoPushTokens: next });
-		return { success: true, expoPushTokens: next };
+		await this.pushDelivery.register(userId, expoPushToken);
+		return { success: true };
 	}
 
 	async unregisterExpoPushToken(userId: string, expoPushToken: string) {
-		const user = await this.userRepo.findOne({ where: { id: userId } });
-		if (!user) throw new NotFoundException('User not found');
-
-		const current = Array.isArray(user.expoPushTokens) ? user.expoPushTokens : [];
-		const next = current.filter(token => token !== expoPushToken);
-
-		await this.userRepo.update(userId, { expoPushTokens: next });
+		await this.pushDelivery.dropTokens([expoPushToken], userId);
 		return { success: true };
 	}
 
@@ -78,6 +72,7 @@ export class ChatService {
 			backgroundOnly: boolean;
 			groupByConversation: boolean;
 			blockedUserIds: string[];
+			mutedConversationIds: string[];
 		}>,
 	) {
 		const user = await this.userRepo.findOne({
@@ -177,6 +172,7 @@ export class ChatService {
 			)
 			.innerJoin('m.conversation', 'c')
 			.innerJoin(ChatParticipant, 'p', 'p.conversationId = c.id AND p.userId = :userId AND p.isActive = true', { userId })
+			.where(NOT_BLOCKED, { userId })
 			.groupBy('c.id')
 			.getRawMany<{ conversationId: string; unread: string }>();
 
@@ -240,7 +236,7 @@ export class ChatService {
 							return !others.some((id: string) => blocked.has(String(id)));
 					  });
 
-			return filtered;
+			return withoutPrivateFields(filtered);
 		} catch (error) {
 			console.error('Error loading conversations:', error);
 			throw new Error('Failed to load conversations');
@@ -301,7 +297,26 @@ export class ChatService {
 		});
 		await this.markConversationAsRead(conversationId, userId);
 
-		return messages
+		return withoutPrivateFields(messages);
+	}
+
+	/** The newest messages of several conversations at once, without reading them: the app keeps them for offline. */
+	async recentMessages(userId: string, conversationIds: string[], limit: number) {
+		const ids = [...new Set(conversationIds)].filter(id => isUUID(id)).slice(0, 15);
+		if (!ids.length) return {};
+		const mine = await this.participantRepo.find({ where: { conversation: { id: In(ids) }, user: { id: userId }, isActive: true }, relations: ['conversation'] });
+		const threads = await Promise.all(
+			mine.map(async ({ conversation }) => {
+				const newest = await this.messageRepo.find({
+					where: { conversation: { id: conversation.id }, isDeleted: false },
+					relations: ['sender', 'replyTo', 'replyTo.sender'],
+					order: { created_at: 'DESC' },
+					take: Math.min(50, Math.max(1, limit || 30)),
+				});
+				return [conversation.id, withoutPrivateFields(newest.reverse())];
+			}),
+		);
+		return Object.fromEntries(threads);
 	}
 
 	async markConversationAsRead(conversationId: string, userId: string) {
@@ -351,10 +366,7 @@ export class ChatService {
 
 		await this.participantRepo.save(newParticipants);
 
-		return this.conversationRepo.findOne({
-			where: { id: conversationId },
-			relations: ['chatParticipants', 'chatParticipants.user'],
-		});
+		return this.conversationWithPeople(conversationId);
 	}
 
 	async removeParticipant(conversationId: string, userId: string, removedBy: string) {
@@ -388,11 +400,11 @@ export class ChatService {
 			query = query.andWhere('client.id = :clientId', { clientId });
 		}
 
-		return query.getMany();
+		return withoutPrivateFields(await query.getMany());
 	}
 
 	async searchConversations(userId: string, query: string) {
-		return this.conversationRepo
+		const found = await this.conversationRepo
 			.createQueryBuilder('conversation')
 			.innerJoin('conversation.chatParticipants', 'participant', 'participant.userId = :userId AND participant.isActive = true', { userId })
 			.leftJoinAndSelect('conversation.chatParticipants', 'participants')
@@ -402,6 +414,7 @@ export class ChatService {
 			.orWhere('user.email ILIKE :query', { query: `%${query}%` })
 			.orderBy('conversation.lastMessageAt', 'DESC')
 			.getMany();
+		return withoutPrivateFields(found);
 	}
 
 	private sanitizeChatUser(user: User | null | undefined) {
@@ -527,10 +540,7 @@ export class ChatService {
 			const existing = await this.conversationRepo.createQueryBuilder('c').innerJoin('c.chatParticipants', 'p1', 'p1.userId = :userId1', { userId1: createdBy.id }).innerJoin('c.chatParticipants', 'p2', 'p2.userId = :userId2', { userId2: participantIds[0] }).where('c.isGroup = false').getOne();
 
 			if (existing) {
-				return this.conversationRepo.findOne({
-					where: { id: existing.id },
-					relations: ['chatParticipants', 'chatParticipants.user'],
-				});
+				return this.conversationWithPeople(existing.id);
 			}
 		}
 
@@ -566,10 +576,11 @@ export class ChatService {
 			lastMessageAt: new Date(),
 		});
 
-		return this.conversationRepo.findOne({
-			where: { id: savedConversation.id },
-			relations: ['chatParticipants', 'chatParticipants.user'],
-		});
+		return this.conversationWithPeople(savedConversation.id);
+	}
+
+	private async conversationWithPeople(id: string) {
+		return withoutPrivateFields(await this.conversationRepo.findOne({ where: { id }, relations: ['chatParticipants', 'chatParticipants.user'] }));
 	}
 
 	async getOrCreateDirectConversation(currentUserId: string, targetUserId: string) {
@@ -586,10 +597,7 @@ export class ChatService {
 		const existingConversation = await this.conversationRepo.createQueryBuilder('conversation').innerJoinAndSelect('conversation.chatParticipants', 'participant1').innerJoinAndSelect('participant1.user', 'user1').innerJoin('conversation.chatParticipants', 'participant2').innerJoin('participant2.user', 'user2').where('user1.id = :currentUserId', { currentUserId }).andWhere('user2.id = :targetUserId', { targetUserId }).andWhere('conversation.isGroup = false').andWhere('participant1.isActive = true').andWhere('participant2.isActive = true').getOne();
 
 		if (existingConversation) {
-			return this.conversationRepo.findOne({
-				where: { id: existingConversation.id },
-				relations: ['chatParticipants', 'chatParticipants.user'],
-			});
+			return this.conversationWithPeople(existingConversation.id);
 		}
 
 		// Create new conversation

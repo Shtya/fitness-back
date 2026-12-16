@@ -7,6 +7,7 @@ import { RemindersService } from './reminder.service';
 import { RemindersController } from './reminder.controller';
 import { RemindersScheduler } from './reminders.scheduler';
 import { ReminderGateway } from './reminder.gateway';
+import { PrayerTimesService } from './prayer-times.service';
 import { NotificationModule } from '../notification/notification.module';
 
 @Module({
@@ -19,7 +20,7 @@ import { NotificationModule } from '../notification/notification.module';
     NotificationModule,
   ],
   controllers: [RemindersController],
-  providers: [RemindersService, RemindersScheduler, ReminderGateway],
+  providers: [RemindersService, PrayerTimesService, RemindersScheduler, ReminderGateway],
   exports: [RemindersService, ReminderGateway],
 })
 export class ReminderModule {}

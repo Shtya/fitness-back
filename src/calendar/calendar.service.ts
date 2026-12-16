@@ -22,14 +22,18 @@ import {
 } from 'dto/calendar.dto';
 import { User, UserRole } from '../../entities/global.entity';
 import { isUUID } from 'class-validator';
-import { ExpoPushService } from '../notification/expo-push.service';
-import { BadgeService } from '../notification/badge.service';
-import { NOTIFICATION_CHANNELS } from '../notification/notification-channels';
+import { NotificationGateway } from '../notification/notification.gateway';
+import { PushDeliveryService } from '../notification/push-delivery.service';
+import { addDays, itemIsOn, zoneClock } from '../../common/occurrences';
 
-/** Calendar due times match the rest of the product (reminders / PRS). */
-const CALENDAR_TZ = 'Africa/Cairo';
-/** Dedupe window so a delayed cron minute still fires once. */
-const NOTIFY_DEDUPE_MS = 90_000;
+const TYPE_NAMES: Record<string, { ar: string; en: string }> = {
+	habit: { ar: 'عادة', en: 'Habit' },
+	task: { ar: 'مهمة', en: 'Task' },
+	meeting: { ar: 'اجتماع', en: 'Meeting' },
+	reminder: { ar: 'تذكير', en: 'Reminder' },
+	billing: { ar: 'دفعة', en: 'Billing' },
+	event: { ar: 'موعد في التقويم', en: 'Calendar event' },
+};
 
 
 const DEFAULT_TYPES = [
@@ -100,14 +104,11 @@ export class CalendarService {
 		@InjectRepository(CalendarCompletion) private readonly completionRepo: Repository<CalendarCompletion>,
 		@InjectRepository(CalendarSettings) private readonly settingsRepo: Repository<CalendarSettings>,
 		@InjectRepository(CommitmentTimer) private readonly commitmentRepo: Repository<CommitmentTimer>,
-		@InjectRepository(User) private readonly userRepo: Repository<User>,
-		private readonly expoPushService: ExpoPushService,
-		private readonly badgeService: BadgeService,
+		private readonly pushDelivery: PushDeliveryService,
+		private readonly notificationGateway: NotificationGateway,
 	) { }
 
 	private readonly logger = new Logger(CalendarService.name);
-	/** itemId_date_HH:MM → last sent ms (in-process dedupe; mirrors reminder window). */
-	private readonly recentlyNotified = new Map<string, number>();
 
 	private normalizeTime(raw?: string | null): string | null {
 		if (!raw) return null;
@@ -119,165 +120,65 @@ export class CalendarService {
 		return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
 	}
 
-	/** Calendar clock in Africa/Cairo — not the host machine TZ (often UTC on servers). */
-	private partsInCairo(d: Date) {
-		const parts = Object.fromEntries(
-			new Intl.DateTimeFormat('en-CA', {
-				timeZone: CALENDAR_TZ,
-				year: 'numeric',
-				month: '2-digit',
-				day: '2-digit',
-				hour: '2-digit',
-				minute: '2-digit',
-				hour12: false,
-			})
-				.formatToParts(d)
-				.filter((p) => p.type !== 'literal')
-				.map((p) => [p.type, p.value]),
-		) as Record<string, string>;
-
-		let hour = parts.hour ?? '00';
-		if (hour === '24') hour = '00';
-		const dateKey = `${parts.year}-${parts.month}-${parts.day}`;
-		const timeKey = `${hour.padStart(2, '0')}:${(parts.minute ?? '00').padStart(2, '0')}`;
-		return { dateKey, timeKey };
-	}
-
-	private daysBetween(a: string, b: string) {
-		const [ay, am, ad] = a.split('-').map(Number);
-		const [by, bm, bd] = b.split('-').map(Number);
-		const A = Date.UTC(ay, am - 1, ad);
-		const B = Date.UTC(by, bm - 1, bd);
-		return Math.round((B - A) / 86_400_000);
-	}
-
-	private weekdayMon0(dateKey: string) {
-		const [y, m, d] = dateKey.split('-').map(Number);
-		const js = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0=Sun..6=Sat
-		return js === 0 ? 6 : js - 1; // Mon=0 .. Sun=6
-	}
-
-	/** Same occurrence rules as the mobile calendar grid. */
-	private occursOnDate(item: CalendarItem, dateKey: string) {
-		const start = String(item.startDate || '').slice(0, 10);
-		if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return false;
-		if (dateKey < start) return false;
-
-		const interval = Math.max(1, Number(item.recurrenceInterval) || 1);
-		const diff = this.daysBetween(start, dateKey);
-		const recurrence = item.recurrence || CalendarRecurrence.NONE;
-
-		switch (recurrence) {
-			case CalendarRecurrence.NONE:
-				return dateKey === start;
-			case CalendarRecurrence.DAILY:
-			case CalendarRecurrence.EVERY_X_DAYS:
-				return diff % interval === 0;
-			case CalendarRecurrence.WEEKLY:
-				return diff % (7 * interval) === 0;
-			case CalendarRecurrence.MONTHLY:
-				return Number(dateKey.slice(8, 10)) === Number(start.slice(8, 10));
-			case CalendarRecurrence.CUSTOM: {
-				const mapped = this.weekdayMon0(dateKey);
-				return Array.isArray(item.recurrenceDays) && item.recurrenceDays.includes(mapped);
-			}
-			default:
-				return false;
-		}
-	}
-
-	private wasRecentlyNotified(key: string) {
-		const at = this.recentlyNotified.get(key);
-		if (!at) return false;
-		if (Date.now() - at > NOTIFY_DEDUPE_MS) {
-			this.recentlyNotified.delete(key);
-			return false;
-		}
-		return true;
-	}
-
-	private markNotified(key: string) {
-		const now = Date.now();
-		this.recentlyNotified.set(key, now);
-		for (const [k, at] of this.recentlyNotified) {
-			if (now - at > NOTIFY_DEDUPE_MS) this.recentlyNotified.delete(k);
-		}
-	}
-
-	/**
-	 * Due when Cairo clock hits the item's HH:MM on an occurrence day.
-	 * Also accepts the previous Cairo minute so a late cron tick still delivers once.
-	 */
-	private resolveDueFire(item: CalendarItem, now: Date): { dateKey: string; timeKey: string } | null {
-		const itemTime = this.normalizeTime(item.startTime);
-		if (!itemTime || !item.startDate) return null;
-
-		const candidates = [now, new Date(now.getTime() - 60_000)].map((d) => this.partsInCairo(d));
-		for (const { dateKey, timeKey } of candidates) {
-			if (timeKey !== itemTime) continue;
-			if (!this.occursOnDate(item, dateKey)) continue;
-			return { dateKey, timeKey };
-		}
-		return null;
-	}
+	/** The server was down or busy: still worth a push this long after the time. */
+	private static readonly LATE_MINUTES = 5;
 
 	async checkAndSendCalendarNotifications(now: Date = new Date()) {
-		const items = await this.itemRepo.find({
-			where: { startTime: Not(IsNull()) },
-		});
-
-		let sent = 0;
+		const items = await this.itemRepo.find({ where: { startTime: Not(IsNull()) } });
+		const zones = new Map<string, string>();
 		for (const item of items) {
 			try {
-				if (!item.userId) continue;
+				if (!item.userId || !item.startDate) continue;
+				const time = this.normalizeTime(item.startTime);
+				if (!time) continue;
+				if (!zones.has(item.userId)) zones.set(item.userId, await this.pushDelivery.zoneOf(item.userId));
+				const clock = zoneClock(zones.get(item.userId));
 
-				const due = this.resolveDueFire(item, now);
-				if (!due) continue;
-
-				const dedupeKey = `${item.id}_${due.dateKey}_${due.timeKey}`;
-				if (this.wasRecentlyNotified(dedupeKey)) continue;
-
-				const done = await this.completionRepo.findOne({
-					where: {
-						itemId: item.id,
-						date: due.dateKey,
-						userId: item.userId,
-						completed: true,
-					},
-				});
-				if (done) continue;
-
-				const user = await this.userRepo.findOne({ where: { id: item.userId } });
-				if (!user?.expoPushTokens?.length) continue;
-
-				const pushResult = await this.expoPushService.sendToTokens(user.expoPushTokens, {
-					title: item.title,
-					body: item.typeKey ? `📅 ${item.typeKey}` : '📅 Calendar reminder',
-					data: {
-						type: 'calendar_item',
-						itemId: item.id,
-						startDate: due.dateKey,
-						startTime: due.timeKey,
-					},
-					channelId: NOTIFICATION_CHANNELS.CALENDAR,
-					badge: await this.badgeService.getTotalBadge(item.userId),
-				});
-				if (pushResult.deadTokens?.length) {
-					const next = user.expoPushTokens.filter((t) => !pushResult.deadTokens.includes(t));
-					await this.userRepo.update(user.id, { expoPushTokens: next });
+				// Today in the user's zone, and yesterday for a late tick just after midnight.
+				const today = clock.parts(now.getTime()).dateKey;
+				for (const day of [today, addDays(today, -1)]) {
+					const at = clock.toMs(day, time);
+					const late = now.getTime() - at;
+					if (late < 0 || late > CalendarService.LATE_MINUTES * 60_000) continue;
+					// An event written now for a minute ago is not news.
+					if (new Date(item.created_at).getTime() > at + 60_000 || !itemIsOn(item, day)) continue;
+					await this.ring(item, day, time, at);
 				}
-
-				this.markNotified(dedupeKey);
-				sent += 1;
 			} catch (error) {
 				this.logger.error(`Failed to send calendar notification for item ${item.id}`, error as any);
 			}
 		}
-
-		if (sent > 0) {
-			this.logger.log(`Calendar push: sent ${sent} notification(s)`);
-		}
 	}
+
+	private async ring(item: CalendarItem, day: string, time: string, at: number) {
+		const occurrence = `${day} ${time}`;
+		// Whoever writes it down rings it: one push, also with two server processes or after a restart.
+		const claimed = await this.itemRepo.query(
+			`UPDATE calendar_items SET "lastNotified" = $1 WHERE id = $2 AND "lastNotified" IS DISTINCT FROM $1 RETURNING id`,
+			[occurrence, item.id],
+		);
+		if (!(Array.isArray(claimed[0]) ? claimed[0] : claimed).length) return;
+
+		const where = { itemId: item.id, date: day, userId: item.userId, completed: true };
+		if (await this.completionRepo.findOne({ where })) return;
+
+		const settings = await this.settingsRepo.findOne({ where: { userId: item.userId } });
+		const minute = Math.floor(at / 60_000);
+		await this.pushDelivery.send(item.userId, {
+			kind: 'calendar',
+			title: item.title,
+			body: item.note || (l => `${time} · ${item.type?.name ?? TYPE_NAMES[item.typeKey]?.[l] ?? TYPE_NAMES.event[l]}`),
+			data: { type: 'calendar_item', itemId: item.id, startDate: day, startTime: time, at: minute * 60_000 },
+			tag: `calendar_${item.id}_${minute}`,
+			silent: settings?.soundEnabled === false,
+			alarm: { id: item.id, at },
+		});
+	}
+
+	private changed(userId: string) {
+		this.notificationGateway.emitToUser(userId, 'calendar_changed');
+	}
+
 	async getState(user: any) {
 		const [
 			itemsRes,
@@ -493,8 +394,18 @@ export class CalendarService {
 
 		const typeKey = rawType && !isUUID(rawType) ? rawType : null; // "habit", "task", ...
 
+		// The app names its items itself, so one made offline can be sent again without a copy.
+		const id = isUUID(dto.id) ? String(dto.id) : undefined;
+		if (id) {
+			const known = await this.itemRepo.findOne({ where: { id }, withDeleted: true });
+			if (known && (known.deleted_at || known.userId !== user.id)) throw new BadRequestException('Item already exists');
+			if (known) return this.updateItem(user, id, dto);
+		}
+
 		const item = this.itemRepo.create({
+			...(id ? { id } : {}),
 			title: dto.title,
+			note: dto.note ? String(dto.note).slice(0, 5000) : null,
 			typeId,
 			typeKey,
 			startDate: dto.startDate,
@@ -505,7 +416,9 @@ export class CalendarService {
 			userId: user.id,
 			adminId,
 		});
-		return this.itemRepo.save(item);
+		const saved = await this.itemRepo.save(item);
+		this.changed(user.id);
+		return saved;
 	}
 
 	async updateItem(user: User, id: string, dto: any) {
@@ -536,6 +449,7 @@ export class CalendarService {
 
 		Object.assign(item, {
 			title: dto.title ?? item.title,
+			note: dto.note !== undefined ? (dto.note ? String(dto.note).slice(0, 5000) : null) : item.note,
 			typeId: nextTypeId,
 			typeKey: nextTypeKey,
 			startDate: dto.startDate ?? item.startDate,
@@ -546,7 +460,9 @@ export class CalendarService {
 			recurrenceDays: dto.recurrenceDays ?? item.recurrenceDays,
 		});
 
-		return this.itemRepo.save(item);
+		const saved = await this.itemRepo.save(item);
+		this.changed(user.id);
+		return saved;
 	}
 
 	async deleteItem(user: User, id: string) {
@@ -557,6 +473,7 @@ export class CalendarService {
 		if (!item) throw new NotFoundException('Item not found');
 
 		await this.itemRepo.softRemove(item);
+		this.changed(user.id);
 		return { ok: true };
 	}
 
@@ -640,6 +557,7 @@ export class CalendarService {
 
 		if (dto.completed === false) {
 			await this.completionRepo.delete({ itemId, date, userId: user.id, adminId } as any);
+			this.changed(user.id);
 			return { key, completed: false };
 		}
 
@@ -660,6 +578,7 @@ export class CalendarService {
 		}
 
 		await this.completionRepo.save(row);
+		this.changed(user.id);
 
 		return { key, completed: true };
 	}

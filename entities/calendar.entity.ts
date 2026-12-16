@@ -62,6 +62,9 @@ export class CalendarItem extends CoreEntity {
 	@Column({ type: 'varchar', length: 220 })
 	title!: string;
 
+	@Column({ type: 'text', nullable: true })
+	note?: string | null;
+
 	// ✅ built-in types: "habit" | "task" | ...
 	@Column({ type: 'varchar', length: 50, nullable: true })
 	typeKey!: string | null;
@@ -87,6 +90,10 @@ export class CalendarItem extends CoreEntity {
 
 	@Column('int', { array: true, default: '{}' })
 	recurrenceDays!: number[];
+
+	/** The occurrence a push was sent for last ("2026-12-16 09:00"), so a restart does not send it twice. */
+	@Column({ type: 'varchar', length: 16, nullable: true, select: false })
+	lastNotified?: string | null;
 
 	@Column({ type: 'uuid' })
 	userId!: string;
@@ -150,6 +157,9 @@ export class CalendarSettings extends CoreEntity {
 
 	@Column({ type: 'boolean', default: true })
 	confirmBeforeDelete!: boolean;
+
+	@Column({ type: 'boolean', default: true })
+	soundEnabled!: boolean;
 
 
 	@Column({ type: 'uuid' })

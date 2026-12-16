@@ -386,6 +386,8 @@ export class User extends CoreEntity {
 		groupByConversation: boolean;
 		/** User IDs this client has blocked in chat (UGC moderation). */
 		blockedUserIds?: string[];
+		/** Conversations that stay silent: no push, still counted as unread. */
+		mutedConversationIds?: string[];
 	};
 
 	@Column('text', { array: true, default: '{}' })
@@ -587,6 +589,7 @@ export class ChatParticipant extends CoreEntity {
 }
 
 @Entity('chat_messages')
+@Index('uq_chat_message_sender_client', ['sender', 'clientId'], { unique: true, where: '"clientId" IS NOT NULL' })
 export class ChatMessage extends CoreEntity {
 	@ManyToOne(() => ChatConversation, conversation => conversation.messages, { onDelete: 'CASCADE' })
 	conversation: ChatConversation;
@@ -628,6 +631,10 @@ attachments: {
 
 	@Column({ type: 'timestamptz', nullable: true })
 	readBy: Date | null;
+
+	/** The id the sender's app gave the message, so sending it again does not add a second one. */
+	@Column({ type: 'varchar', length: 64, nullable: true })
+	clientId: string | null;
 }
 
 /* =========================================================

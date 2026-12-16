@@ -188,6 +188,10 @@ export class UserReminderSettings {
   @Column({ type: 'jsonb', default: () => `'{ "start": "10:00 PM", "end": "07:00 AM" }'` })
   quietHours!: { start: string; end: string };
 
+  // Off until the user turns it on: every row was created with the default hours above.
+  @Column({ type: 'boolean', default: false })
+  quietHoursEnabled!: boolean;
+
   @Column({ type: 'varchar', length: 32, default: 'normal' })
   priorityDefault!: 'low' | 'normal' | 'high';
 

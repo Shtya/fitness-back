@@ -46,7 +46,7 @@ describe('branding defaults', () => {
     expect(navigation.tabs.map((t) => t.key)).toEqual(['MyNutrition', 'Chat', 'MyWorkouts', 'Workspace']);
     expect(navigation.tabs.filter((t) => t.visible)).toHaveLength(2);
     expect(navigation.menu[0]).toEqual({ key: 'MyProfile', visible: true });
-    expect(navigation.menu).toHaveLength(8);
+    expect(navigation.menu).toHaveLength(9);
   });
 
   it('a patch changes only what it names', () => {

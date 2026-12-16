@@ -86,6 +86,12 @@ export class NutritionController {
     return this.nutritionService.getClientMealPlan(req.user.id);
   }
 
+  /** The person edits the foods of one meal; a shared plan becomes their own version first. */
+  @Put('my/meal-plan/meals')
+  updateMyMeal(@Request() req, @Body() body: any, @Query('lang') lang?: 'ar' | 'en') {
+    return this.nutritionService.updateMyMeal(req.user.id, body, lang);
+  }
+
   @Get('my/meal-logs')
   getMealLogs(@Request() req, @Query('days') days?: number, @Query('userId') userId?: string, @Query('date') date?: string) {
     return this.nutritionService.getMealLogs(userId ?? req.user.id, days, date);

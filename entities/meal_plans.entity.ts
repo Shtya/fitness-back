@@ -348,6 +348,11 @@ export class MealLog extends CoreEntity {
 	@Column({ type: 'timestamptz' })
 	eatenAt!: Date;
 
+	/** The person's own day this log belongs to ("YYYY-MM-DD" in their timezone, Cairo by default). */
+	@Index()
+	@Column({ type: 'date', nullable: true })
+	date!: string | null;
+
 	@Column({ type: 'int' })
 	adherence!: number;
 
@@ -377,6 +382,10 @@ export class MealLogItem extends CoreEntity {
 
 	@Column({ type: 'decimal', precision: 10, scale: 2, nullable: true })
 	quantity!: number | null;
+
+	/** The plan's item this tick is for: two items of a meal can share a name. Null in older logs. */
+	@Column({ type: 'varchar', length: 64, nullable: true })
+	itemId!: string | null;
 
 	@ManyToOne(() => MealLog, (mealLog) => mealLog.items, { onDelete: 'CASCADE' })
 	@JoinColumn({ name: 'meal_log_id' })

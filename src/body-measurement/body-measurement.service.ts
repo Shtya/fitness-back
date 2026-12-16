@@ -169,7 +169,8 @@ export class BodyMeasurementService {
 			arms: toNum(dto.upperArm ?? dto.arms),
 			thighs: toNum(dto.thigh ?? dto.thighs),
 			inseam: toNum(dto.inseam),
-			weight: toNum(dto.weight),
+			// A body scan has no weight: the one already saved for that day stays.
+			weight: dto.weight === undefined ? (existing?.weight ?? null) : toNum(dto.weight),
 			unit: dto.unit || 'cm',
 			source: dto.source || 'ai',
 			confidence: dto.confidence || null,

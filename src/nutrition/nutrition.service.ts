@@ -38,6 +38,7 @@ import { parsePagination } from 'common/pagination';
 import { Food } from '../../entities/foods.entity';
 import { FoodsService } from '../foods/foods.service';
 import { normalizeItemUnit, nutritionFor } from '../foods/food-nutrition';
+import { dayBounds, dayIn, isYmd, validTimezone } from 'common/zoned-day';
 
 type FoodsById = Map<string, Food>;
 
@@ -65,19 +66,6 @@ const t = (lang: Lang | undefined, key: string) => {
   };
   return (M[key] || { ar: key, en: key })[L];
 };
-
-function isYMD(s: string) {
-  return /^\d{4}-\d{2}-\d{2}$/.test(s);
-}
-
-function dayBoundsUTC(dateInput: string | Date) {
-  const d = typeof dateInput === 'string' ? (isYMD(dateInput) ? new Date(dateInput + 'T00:00:00Z') : new Date(dateInput)) : new Date(dateInput);
-  if (isNaN(d.getTime())) throw new Error('Invalid date');
-  const start = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0));
-  const end = new Date(start);
-  end.setUTCDate(end.getUTCDate() + 1);
-  return { start, end };
-}
 
 @Injectable()
 export class NutritionService implements OnModuleInit {
@@ -110,6 +98,11 @@ export class NutritionService implements OnModuleInit {
       for (const statement of PERSONAL_MEAL_PLAN_SCHEMA_STATEMENTS) await this.dataSource.query(statement);
     } catch (error) {
       this.logger.error(`Per-person meal plan columns could not be added: ${(error as Error)?.message || error}`);
+    }
+    try {
+      for (const statement of MEAL_LOG_DAY_STATEMENTS) await this.dataSource.query(statement);
+    } catch (error) {
+      this.logger.error(`Meal log days could not be filled: ${(error as Error)?.message || error}`);
     }
   }
 
@@ -331,7 +324,7 @@ export class NutritionService implements OnModuleInit {
     });
     const foods = await this.loadPlanFoods(createDto, user);
 
-    return this.dataSource.transaction(async (manager) => {
+    const planId = await this.dataSource.transaction(async (manager) => {
       const planRepo = manager.getRepository(MealPlan);
       const dayRepo = manager.getRepository(MealPlanDay);
       const mealRepo = manager.getRepository(Meal);
@@ -424,11 +417,16 @@ export class NutritionService implements OnModuleInit {
         }
       }
 
-      const full = await manager.getRepository(MealPlan).findOne({ where: { id: savedPlan.id } });
-      if (!full) throw new NotFoundException(t(lang, 'plan_not_found'));
-      const hydrated = await this.fetchPlanDetailsOrdered(savedPlan.id);
-      return this.hydratePlanRecipeItems(hydrated as any);
+      return savedPlan.id;
     });
+    return this.loadSavedPlan(planId, lang);
+  }
+
+  /** A plan read back once its transaction is committed: read inside it, another connection sees nothing yet. */
+  private async loadSavedPlan(id: string, lang?: Lang): Promise<MealPlan> {
+    const hydrated = await this.fetchPlanDetailsOrdered(id);
+    if (!hydrated) throw new NotFoundException(t(lang, 'plan_not_found'));
+    return this.hydratePlanRecipeItems(hydrated as any);
   }
 
   async findAllMealPlans(
@@ -504,7 +502,7 @@ export class NutritionService implements OnModuleInit {
     }
     const foods = await this.loadPlanFoods(updateDto, user);
 
-    return this.dataSource.transaction(async (manager) => {
+    await this.dataSource.transaction(async (manager) => {
       const planRepo = manager.getRepository(MealPlan);
       const dayRepo = manager.getRepository(MealPlanDay);
       const mealRepo = manager.getRepository(Meal);
@@ -524,10 +522,7 @@ export class NutritionService implements OnModuleInit {
       await planRepo.save(plan);
 
       // ✅ if no baseMeals in updateDto => keep structure (only metadata updated)
-      if (!updateDto.baseMeals || !Array.isArray(updateDto.baseMeals) || updateDto.baseMeals.length === 0) {
-        const hydrated = await this.fetchPlanDetailsOrdered(id);
-        return this.hydratePlanRecipeItems(hydrated as any);
-      }
+      if (!updateDto.baseMeals || !Array.isArray(updateDto.baseMeals) || updateDto.baseMeals.length === 0) return;
 
       // ensure days exist (in case old data missing)
       if (!plan.days || plan.days.length === 0) {
@@ -618,10 +613,8 @@ export class NutritionService implements OnModuleInit {
           );
         }
       }
-
-      const hydrated = await this.fetchPlanDetailsOrdered(id);
-      return this.hydratePlanRecipeItems(hydrated as any);
     });
+    return this.loadSavedPlan(id, lang);
   }
 
   async deleteMealPlan(id: string, user: { id: string; role: UserRole }, lang?: Lang): Promise<{ success: true }> {
@@ -746,22 +739,75 @@ export class NutritionService implements OnModuleInit {
     if (!user?.activeMealPlan) throw new NotFoundException('No active meal plan found');
     const plan = await this.fetchPlanDetailsOrdered(user.activeMealPlan.id);
     if (!plan) throw new NotFoundException('No active meal plan found');
-    return this.hydratePlanRecipeItems(plan as any);
+    const hydrated = await this.hydratePlanRecipeItems(plan as any);
+    // The day a tick belongs to is counted in this timezone, on every app.
+    return { ...(hydrated as any), timezone: await this.timezoneOf(userId) };
+  }
+
+  /** The person's timezone (their reminder settings), Cairo when unset. */
+  async timezoneOf(userId: string): Promise<string> {
+    try {
+      const rows = await this.dataSource.query('SELECT timezone FROM reminder_user_settings WHERE "userId" = $1 LIMIT 1', [userId]);
+      return validTimezone(rows?.[0]?.timezone);
+    } catch {
+      return validTimezone(null);
+    }
+  }
+
+  /**
+   * A person changes the foods of one meal of their plan. A plan shared with others is never changed:
+   * the first edit gives the person their own version (as when the coach edits it for them).
+   */
+  async updateMyMeal(userId: string, body: { day: string; mealIndex: number; items: any[] }, lang?: Lang) {
+    const day = String(body?.day || '').toLowerCase();
+    const mealIndex = Number(body?.mealIndex);
+    const items = Array.isArray(body?.items) ? body.items.filter((x: any) => String(x?.name || '').trim()) : null;
+    if (!Object.values(DayOfWeek).includes(day as DayOfWeek) || !Number.isInteger(mealIndex) || mealIndex < 0 || !items?.length) {
+      throw new BadRequestException(isArabicLang(lang) ? 'بيانات الوجبة غير صحيحة' : 'Invalid meal');
+    }
+    const person = await this.userRepo.findOne({ where: { id: userId } });
+    if (!person?.activeMealPlanId) throw new NotFoundException('No active meal plan found');
+    const current: any = await this.fetchPlanDetailsOrdered(person.activeMealPlanId);
+    if (!current) throw new NotFoundException('No active meal plan found');
+    if (!(current.days || []).find((d: any) => d.day === day)?.meals?.[mealIndex]) {
+      throw new NotFoundException(isArabicLang(lang) ? 'الوجبة غير موجودة' : 'Meal not found');
+    }
+
+    const dto = mealPlanAsDto(current, day, mealIndex, items);
+    const actor = { id: person.id, role: person.role, adminId: (person as any).adminId };
+    if (current.ownerUserId === person.id) {
+      await this.updateMealPlan(current.id, dto, actor, lang, { personVersion: true });
+    } else {
+      // keeps pointing at the shared plan, so the coach's "back to original" still works
+      const source = current.sourcePlanId ? (await this.mealPlanRepo.findOne({ where: { id: current.sourcePlanId } })) || current : current;
+      const copy = await this.createMealPlan(dto, actor, lang, { ownerUserId: person.id, source });
+      await this.userRepo.update({ id: person.id }, { activeMealPlanId: copy.id } as any);
+    }
+    return this.getClientMealPlan(userId);
   }
 
   /** ===================== MEAL LOGGING (kept, with date validation fix) ===================== */
   async getMealLogs(userId: string, days: any = 30, date?: string): Promise<MealLog[]> {
     if (date) {
+      const timezone = await this.timezoneOf(userId);
+      let ymd: string;
+      let bounds: { start: Date; end: Date };
       try {
-        const { start, end } = dayBoundsUTC(date);
-        return this.mealLogRepo.find({
-          where: { user: { id: userId } as any, eatenAt: Between(start, end) },
-          order: { eatenAt: 'DESC' },
-          relations: ['items', 'extraFoods', 'supplementsTaken'],
-        });
+        // A full time from an older app is the day it falls on for this person.
+        ymd = isYmd(date) ? date : dayIn(date, timezone);
+        bounds = dayBounds(ymd, timezone);
       } catch {
         throw new BadRequestException(t(undefined, 'invalid_date'));
       }
+      return this.mealLogRepo.find({
+        where: [
+          { user: { id: userId } as any, date: ymd },
+          // written before logs had a day of their own and not filled in yet
+          { user: { id: userId } as any, date: IsNull(), eatenAt: Between(bounds.start, bounds.end) },
+        ] as any,
+        order: { eatenAt: 'DESC' },
+        relations: ['items', 'extraFoods', 'supplementsTaken'],
+      });
     }
 
     const daysNumber = Number(days);
@@ -779,10 +825,8 @@ export class NutritionService implements OnModuleInit {
 
   async logMeal(userId: string, logDto: LogMealDto): Promise<MealLog> {
     const eatenAt = new Date(logDto.eatenAt || new Date());
-    const startOfDay = new Date(eatenAt);
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date(startOfDay);
-    endOfDay.setDate(endOfDay.getDate() + 1);
+    // The day the person marked; older apps send only a time, read in the person's timezone.
+    const date = isYmd(logDto.date) ? logDto.date : dayIn(eatenAt, await this.timezoneOf(userId));
 
     return this.dataSource.transaction(async (manager) => {
       const userRepo = manager.getRepository(User);
@@ -803,7 +847,7 @@ export class NutritionService implements OnModuleInit {
           planId: logDto.planId,
           day: logDto.day,
           mealIndex: logDto.mealIndex ?? IsNull(),
-          eatenAt: Between(startOfDay, endOfDay),
+          date,
         } as any,
         relations: ['items', 'extraFoods', 'supplementsTaken'],
       });
@@ -817,19 +861,18 @@ export class NutritionService implements OnModuleInit {
         await mealLogRepo.save(existing);
 
         // Older app versions send only the item that was tapped: replace what was sent, keep the rest.
-        const sentItems = [...new Set((logDto.items ?? []).map((i) => i.name))];
-        if (sentItems.length) {
-          await mealLogItemRepo.delete({ mealLog: { id: existing.id } as any, name: In(sentItems) });
-          await mealLogItemRepo.save(
-            logDto.items.map((i) =>
-              mealLogItemRepo.create({
-                mealLog: existing,
-                name: i.name,
-                taken: i.taken,
-                quantity: i.qty ?? null,
-              }),
-            ),
-          );
+        // Items are matched by their plan id when the app sends it (two can share a name), else by name.
+        const sent = logDto.items ?? [];
+        if (sent.length) {
+          const ids = [...new Set(sent.map((i) => i.itemId).filter(Boolean))] as string[];
+          const names = [...new Set(sent.filter((i) => !i.itemId).map((i) => i.name))];
+          if (ids.length) {
+            await mealLogItemRepo.delete({ mealLog: { id: existing.id } as any, itemId: In(ids) });
+            // rows from before ids, for the same foods
+            await mealLogItemRepo.delete({ mealLog: { id: existing.id } as any, itemId: IsNull(), name: In([...new Set(sent.map((i) => i.name))]) });
+          }
+          if (names.length) await mealLogItemRepo.delete({ mealLog: { id: existing.id } as any, name: In(names) });
+          await mealLogItemRepo.save(sent.map((i) => mealLogItemRepo.create(logItemOf(existing, i))));
         }
 
         if (logDto.extraFoods?.length) {
@@ -877,6 +920,7 @@ export class NutritionService implements OnModuleInit {
         mealIndex: logDto.mealIndex,
         mealTitle: logDto.mealTitle,
         eatenAt,
+        date,
         adherence: logDto.adherence,
         notes: logDto.notes,
         notifyCoach: logDto.notifyCoach,
@@ -886,14 +930,7 @@ export class NutritionService implements OnModuleInit {
 
       if (logDto.items?.length) {
         await mealLogItemRepo.save(
-          logDto.items.map((i) =>
-            mealLogItemRepo.create({
-              mealLog: savedLog,
-              name: i.name,
-              taken: i.taken,
-              quantity: i.qty ?? null,
-            }),
-          ),
+          logDto.items.map((i) => mealLogItemRepo.create(logItemOf(savedLog, i))),
         );
       }
 
@@ -1019,6 +1056,61 @@ export class NutritionService implements OnModuleInit {
 }
 
 /** Mirrors the MealPlan columns ownerUserId/sourcePlanId; additive, existing rows untouched. */
+/** One tick of a log: the item's plan id is kept so items with the same name stay apart. */
+function logItemOf(mealLog: any, i: { name: string; taken: boolean; qty?: number; itemId?: string }) {
+  return { mealLog, name: i.name, taken: i.taken, quantity: i.qty ?? null, itemId: i.itemId ? String(i.itemId) : null };
+}
+
+/**
+ * A saved plan as the payload create/update take, with one meal's foods replaced. Foods kept from
+ * the plan keep their catalog link and alternatives; a plan item's own id is never sent as a food id.
+ */
+export function mealPlanAsDto(plan: any, day: string, mealIndex: number, items: any[]) {
+  const itemOf = (it: any) => ({
+    name: it.name,
+    type: it.itemType === 'recipe' ? 'recipe' : 'food',
+    sourceId: it.sourceId ?? null,
+    quantity: it.quantity == null ? null : Number(it.quantity),
+    unit: normalizeItemUnit(it.unit),
+    calories: it.calories == null ? null : Number(it.calories),
+    alternatives: Array.isArray(it.alternatives) ? it.alternatives : [],
+  });
+  const supps = (list: any[]) => (list || []).map((s: any) => ({ name: s.name, time: s.time, timing: s.timing, bestWith: s.bestWith }));
+  const mealsOf = (d: any) =>
+    (d.meals || []).map((m: any, mi: number) => {
+      const old = m.items || [];
+      const edited =
+        d.day === day && mi === mealIndex
+          ? items.map((x: any, xi: number) => {
+              // the same food as before (its id, else its name): keep what the editor does not show
+              const was = (x.id && old.find((o: any) => o.id === x.id)) || (old[xi]?.name === x.name ? old[xi] : old.find((o: any) => o.name === x.name));
+              const base = was ? itemOf(was) : { type: 'food', sourceId: null, alternatives: [] as any[], calories: null as number | null };
+              const unit = normalizeItemUnit(x.unit ?? was?.unit);
+              const quantity = x.quantity === '' || x.quantity == null ? null : Number(x.quantity);
+              const sameAmount = !!was && Number(was.quantity) === quantity && normalizeItemUnit(was.unit) === unit;
+              const calories = x.calories === '' || x.calories == null ? (sameAmount ? base.calories : null) : Number(x.calories);
+              return { ...base, name: String(x.name).trim(), quantity, unit, calories };
+            })
+          : old.map(itemOf);
+      return { title: m.title, time: m.time, items: edited, supplements: supps(m.supplements) };
+    });
+  const dayOverrides: Record<string, any> = Object.fromEntries((plan.days || []).map((d: any) => [d.day, { meals: mealsOf(d), supplements: supps(d.supplements) }]));
+  const first = (plan.days || []).find((d: any) => (d.meals || []).length);
+  return { name: plan.name, description: plan.desc ?? null, notes: plan.notes ?? null, customizeDays: true, baseMeals: first ? dayOverrides[first.day].meals : [], dayOverrides } as any;
+}
+
+/** Logs carry the person's own day; older logs get it from their time, read in the person's timezone. */
+export const MEAL_LOG_DAY_STATEMENTS = [
+  `ALTER TABLE meal_logs ADD COLUMN IF NOT EXISTS "date" date NULL`,
+  `ALTER TABLE meal_log_items ADD COLUMN IF NOT EXISTS "itemId" varchar(64) NULL`,
+  `CREATE INDEX IF NOT EXISTS "IDX_meal_logs_user_date" ON meal_logs ("userId", "date")`,
+  `UPDATE meal_logs l SET "date" = (l."eatenAt" AT TIME ZONE COALESCE(z.name, 'Africa/Cairo'))::date
+     FROM meal_logs x
+     LEFT JOIN reminder_user_settings s ON s."userId" = x."userId"
+     LEFT JOIN pg_timezone_names z ON z.name = s.timezone
+    WHERE x.id = l.id AND l."date" IS NULL`,
+];
+
 export const PERSONAL_MEAL_PLAN_SCHEMA_STATEMENTS = [
   `ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS "ownerUserId" uuid NULL`,
   `ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS "sourcePlanId" uuid NULL`,
