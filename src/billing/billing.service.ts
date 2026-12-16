@@ -20,7 +20,7 @@ import {
 	SubscriptionStatus,
 	UserSubscription,
 } from 'entities/billing.entity';
-import { User, UserRole } from 'entities/global.entity';
+import { User, UserRole, UserStatus } from 'entities/global.entity';
 import { parsePagination } from 'common/pagination';
 import {
 	BillingActor,
@@ -31,6 +31,7 @@ import {
 	isYmd,
 	money,
 	planOwnerFor,
+	reactivatesOnRenewal,
 	resolvePeriod,
 	todayYmd,
 } from './billing-rules';
@@ -65,7 +66,7 @@ type PaymentMeta = {
 	periodTo?: string | null;
 	subscriptionId?: string | null;
 	supersededSubscriptionIds?: string[];
-	previous?: { subscriptionStart?: string | null; subscriptionEnd?: string | null; membership?: string | null };
+	previous?: { subscriptionStart?: string | null; subscriptionEnd?: string | null; membership?: string | null; status?: UserStatus };
 };
 
 @Injectable()
@@ -392,6 +393,7 @@ export class BillingService {
 			subscriptionStart: client.subscriptionStart ?? null,
 			subscriptionEnd: client.subscriptionEnd ?? null,
 			membership: client.membership ?? null,
+			status: client.status,
 		};
 
 		const paymentId = await this.dataSource.transaction(async (m) => {
@@ -420,6 +422,7 @@ export class BillingService {
 				await m.update(User, client.id, {
 					subscriptionStart: period.start,
 					subscriptionEnd: period.end,
+					...(reactivatesOnRenewal(client.status, period.end, today) ? { status: UserStatus.ACTIVE } : {}),
 					...(plan ? { membership: plan.name.slice(0, 64) } : {}),
 				});
 			}
@@ -490,6 +493,8 @@ export class BillingService {
 							subscriptionStart: prev.subscriptionStart ?? null,
 							subscriptionEnd: prev.subscriptionEnd ?? null,
 							membership: prev.membership ?? null,
+							// The payment had reactivated a suspended client: undo that too.
+							...(prev.status === UserStatus.SUSPENDED ? { status: UserStatus.SUSPENDED } : {}),
 						});
 						const ids = (meta.supersededSubscriptionIds || []).filter((x) => typeof x === 'string');
 						if (ids.length) {
@@ -655,6 +660,7 @@ export class BillingService {
 			membership: plan.name.slice(0, 64),
 			subscriptionStart: saved.startDate,
 			subscriptionEnd: saved.endDate ?? null,
+			...(saved.status === SubscriptionStatus.ACTIVE && reactivatesOnRenewal(user.status, saved.endDate) ? { status: UserStatus.ACTIVE } : {}),
 		});
 
 		return saved;
@@ -662,6 +668,7 @@ export class BillingService {
 
 	async updateSubscription(id: string, dto: any, actor: BillingActor) {
 		const sub = await this.findSubscriptionForActor(id, actor);
+		const before = { status: sub.status, endDate: sub.endDate };
 		if (dto?.action) {
 			const action = String(dto.action).toLowerCase();
 			if (action === 'pause' || action === 'freeze') sub.status = SubscriptionStatus.PAST_DUE;
@@ -682,9 +689,12 @@ export class BillingService {
 		const saved = await this.subscriptionRepo.save(sub);
 
 		if (saved.status === SubscriptionStatus.ACTIVE) {
+			// Only a resumed or extended subscription is a renewal; editing a note is not.
+			const renewed = before.status !== SubscriptionStatus.ACTIVE || String(saved.endDate || '') > String(before.endDate || '');
 			await this.userRepo.update(saved.userId, {
 				subscriptionStart: saved.startDate,
 				subscriptionEnd: saved.endDate,
+				...(renewed && reactivatesOnRenewal(sub.user?.status, saved.endDate) ? { status: UserStatus.ACTIVE } : {}),
 				...(saved.plan ? { membership: saved.plan.name.slice(0, 64) } : {}),
 			});
 		}

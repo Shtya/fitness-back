@@ -13,6 +13,7 @@ import * as crypto from 'crypto';
 import { isUUID } from 'class-validator';
 import { FoodSuggestion, MealPlan } from '../../entities/meal_plans.entity';
 import { PageAccessService } from '../page-access/page-access.service';
+import { reactivatesOnRenewal } from '../billing/billing-rules';
 
 type ProfileActor = { id: string; role: UserRole; adminId?: string | null; coachId?: string | null };
 
@@ -1351,6 +1352,8 @@ export class AuthService {
 
 		// ----- ADMIN / SUPER_ADMIN fields -----
 		const isAdmin = actor?.role === UserRole.ADMIN || actor?.role === UserRole.SUPER_ADMIN;
+		// The edit form always sends a status, the renew dialog only the dates.
+		const isRenewal = dto.status === undefined && !!dto.subscriptionEnd;
 		if (!isAdmin) {
 			// Strip admin-only props if a coach sent them
 			delete (dto as any).role;
@@ -1420,6 +1423,7 @@ export class AuthService {
 			}
 			if (end < start) throw new BadRequestException('subscriptionEnd must be on/after subscriptionStart');
 		}
+		if (isRenewal && reactivatesOnRenewal(user.status, user.subscriptionEnd)) user.status = UserStatus.ACTIVE;
 
 		await this.userRepo.save(user);
 		return this.serialize(user);

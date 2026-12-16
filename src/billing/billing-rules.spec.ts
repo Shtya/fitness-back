@@ -1,4 +1,4 @@
-import { UserRole } from '../../entities/global.entity';
+import { UserRole, UserStatus } from '../../entities/global.entity';
 import {
 	addMonths,
 	canManageClient,
@@ -6,10 +6,20 @@ import {
 	defaultPeriodStart,
 	planEndDate,
 	planOwnerFor,
+	reactivatesOnRenewal,
 	resolvePeriod,
 } from './billing-rules';
 
 describe('billing rules', () => {
+	it('reactivates only a suspended client whose new period has not ended', () => {
+		const today = '2026-12-16';
+		expect(reactivatesOnRenewal(UserStatus.SUSPENDED, '2027-01-15', today)).toBe(true);
+		expect(reactivatesOnRenewal(UserStatus.SUSPENDED, today, today)).toBe(true);
+		expect(reactivatesOnRenewal(UserStatus.SUSPENDED, '2026-12-15', today)).toBe(false);
+		expect(reactivatesOnRenewal(UserStatus.SUSPENDED, null, today)).toBe(false);
+		expect(reactivatesOnRenewal(UserStatus.PENDING, '2027-01-15', today)).toBe(false);
+	});
+
 	describe('planEndDate', () => {
 		it('covers whole calendar months, inclusive', () => {
 			expect(planEndDate('2026-10-15', { interval: 'monthly', intervalCount: 1 })).toBe('2026-11-14');

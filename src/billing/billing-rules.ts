@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 
-import { UserRole } from '../../entities/global.entity';
+import { UserRole, UserStatus } from '../../entities/global.entity';
 
 export type BillingActor = { id: string; role: UserRole | string; adminId?: string | null };
 
@@ -50,6 +50,15 @@ export function planEndDate(start: string, plan: PlanDuration): string | null {
 	const months = INTERVAL_MONTHS[String(plan.interval || '')];
 	if (!months) return null;
 	return addDays(addMonths(start, months * Math.max(1, Number(plan.intervalCount || 1))), -1);
+}
+
+/**
+ * A renewed client can sign in again: suspended becomes active when the new period has not ended.
+ * Pending accounts stay pending, they still need an admin's approval.
+ */
+export function reactivatesOnRenewal(status: UserStatus | null | undefined, newEnd: string | null | undefined, today = todayYmd()): boolean {
+	const end = String(newEnd || '').slice(0, 10);
+	return status === UserStatus.SUSPENDED && isYmd(end) && end >= today;
 }
 
 /** A renewal continues the day after a still-running subscription; otherwise it starts today. */
