@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { DataSource } from 'typeorm';
 import { WhatsAppConversation } from '../entities/whatsapp.entity';
-import { foldSearchSql, foldSearchText, matchConversationSearch, onlyConversationsWithMessages } from './whatsapp-inbox-visibility';
+import { asciiDigits, foldSearchSql, foldSearchText, matchConversationSearch, onlyConversationsWithMessages } from './whatsapp-inbox-visibility';
 
 /**
  * Builds the real SQL from the entity metadata (no database needed). The first version wrote the
@@ -102,5 +102,22 @@ describe('chat list search', () => {
 		expect(params).toMatchObject({ searchDigits: '%201009437066%' });
 		expect(sql).toContain('"contact"."phone_number" LIKE :searchDigits');
 		expect(sql).toContain('"otherContact"."phone_number" LIKE :searchDigits');
+	});
+
+	it('reads Arabic-Indic digits as a number', () => {
+		expect(asciiDigits('٠١٠ ۱۲۳')).toBe('010 123');
+		expect(build('٠١٠١٠٠١٥٨٣٨').params).toMatchObject({ searchDigits: '%01010015838%' });
+	});
+
+	it('also lists chats whose messages contain the words', () => {
+		const query = dataSource
+			.getRepository(WhatsAppConversation)
+			.createQueryBuilder('conversation')
+			.leftJoin('conversation.contact', 'contact')
+			.leftJoin('conversation.group', 'group');
+		matchConversationSearch(query, 'workout', 'conversation', { messageConversationIds: ['c1', 'c2'] });
+		expect(query.getQuery()).toContain('"conversation"."id" IN (:...searchMessageConversationIds)');
+		expect(query.getParameters()).toMatchObject({ searchMessageConversationIds: ['c1', 'c2'] });
+		expect(build('workout').sql).not.toContain('searchMessageConversationIds');
 	});
 });

@@ -50,7 +50,7 @@ import {
 	WhatsAppSendQuoteOptions,
 } from '../providers/whatsapp-provider';
 import { REPAIR_INBOX_ORDER_SQL, shouldAdvanceLastMessageAt } from '../utils/whatsapp-inbox-order';
-import { matchConversationSearch, onlyConversationsWithMessages } from '../utils/whatsapp-inbox-visibility';
+import { matchConversationSearch, onlyConversationsWithMessages, escapeLike } from '../utils/whatsapp-inbox-visibility';
 import { sanitizeBaileysWaMessage } from '../utils/baileys-media-raw';
 import {
 	buildWhatsAppGroupReceiptView,
@@ -830,6 +830,14 @@ function readVoiceDurationFromRaw(raw: unknown): number {
  * acquaintances (معارف), unknown (غير معروفين). A person can be in a group with no reminder.
  */
 const KEEP_IN_TOUCH_GROUPS = ['friends', 'family', 'football', 'acquaintances', 'unknown'] as const;
+
+/** The message that made a chat show up in a search. */
+export interface WhatsAppMessageSearchMatch {
+	messageId: string;
+	text: string;
+	providerTimestamp: string;
+	direction: string;
+}
 
 @Injectable()
 export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
@@ -4737,8 +4745,17 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			});
 		}
 		const normalizedSearch = String(search || '').trim();
+		// Like WhatsApp, a search also finds chats by the words in their messages.
+		const messageMatches = normalizedSearch
+			? await this.findMessageSearchMatches(accountId, normalizedSearch).catch((error) => {
+					this.logger.warn(`Message search failed for ${accountId}: ${error instanceof Error ? error.message : error}`);
+					return new Map<string, WhatsAppMessageSearchMatch>();
+				})
+			: new Map<string, WhatsAppMessageSearchMatch>();
 		if (normalizedSearch) {
-			matchConversationSearch(query, normalizedSearch);
+			matchConversationSearch(query, normalizedSearch, 'conversation', {
+				messageConversationIds: [...messageMatches.keys()],
+			});
 		}
 		if (since) {
 			query.andWhere(
@@ -4747,7 +4764,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			);
 		}
 		const countQuery = query.clone();
-		const [rows, total, archivedStats] = await Promise.all([
+		const [rows, total, archivedStats, inboxStats] = await Promise.all([
 			query
 				.addSelect(PREFERENCE_COALESCE('is_pinned'), 'preference_is_pinned')
 				.addSelect(PREFERENCE_COALESCE('pinned_at'), 'preference_pinned_at')
@@ -4762,6 +4779,11 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				.getMany(),
 			keepInTouchTab ? Promise.resolve(keepInTouch.length) : countQuery.getCount(),
 			this.countArchivedConversations(user.id, accountId, inboxKind, canSeeAll),
+			// Unread across the whole inbox (not archived, not channels), so the page's
+			// "N unread messages" and tab badge do not add up only the rows loaded so far.
+			pageNumber === 1 && !since && inboxKind !== 'channel'
+				? this.countArchivedConversations(user.id, accountId, 'chat', canSeeAll, false)
+				: Promise.resolve(null),
 		]);
 		if (keepInTouchTab) {
 			const order = new Map(keepInTouchPageIds.map((id, index) => [id, index]));
@@ -4804,6 +4826,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 					isEmailMemoAi:
 						String(item.providerChatId || '') === 'email-memo-ai@so7ba.internal',
 					lastMessage: lastMessageByConversationId.get(item.id) || null,
+					...(messageMatches.has(item.id) ? { searchMatch: messageMatches.get(item.id) } : {}),
 					keepInTouch: keepInTouchById.has(item.id)
 						? {
 								days: keepInTouchById.get(item.id)!.days,
@@ -4821,6 +4844,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			scope: canSeeAll ? 'all' : 'assigned',
 			archivedCount: archivedStats.count,
 			archivedUnreadCount: archivedStats.unreadCount,
+			...(inboxStats ? { inboxUnreadCount: inboxStats.unreadCount } : {}),
 			// Badge on the keep-in-touch tab: people you are due to message.
 			keepInTouchCount: keepInTouch.length,
 			keepInTouchDueCount: keepInTouch.filter((item) => item.overdue).length,
@@ -5194,11 +5218,51 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		return ids;
 	}
 
+	/**
+	 * Newest message per chat whose text contains the search, for chat-list search. Served by the
+	 * trigram index on whatsapp_messages.text (3+ characters); shorter searches skip it. Only the
+	 * 2000 newest hits are grouped, so a very common word cannot make the search slow.
+	 */
+	private async findMessageSearchMatches(accountId: string, rawSearch: string) {
+		const matches = new Map<string, WhatsAppMessageSearchMatch>();
+		const search = String(rawSearch || '').trim();
+		if (search.length < 3) return matches;
+		const rows: Array<{ conversationId: string; id: string; text: string; providerTimestamp: Date; direction: string }> =
+			await this.messageRepo.query(
+				`SELECT DISTINCT ON (hit."conversationId") hit.*
+				   FROM (
+					SELECT m.conversation_id AS "conversationId", m.id, m.text,
+					       m.provider_timestamp AS "providerTimestamp", m.direction
+					  FROM whatsapp_messages m
+					 WHERE m.account_id = $1
+					   AND m.deleted_at IS NULL
+					   AND COALESCE(m.deleted_mode, 'none') = 'none'
+					   AND m.text ILIKE $2
+					 ORDER BY m.provider_timestamp DESC
+					 LIMIT 2000
+				   ) hit
+				  ORDER BY hit."conversationId", hit."providerTimestamp" DESC
+				  LIMIT 300`,
+				[accountId, `%${escapeLike(search)}%`],
+			);
+		for (const row of rows) {
+			matches.set(row.conversationId, {
+				messageId: row.id,
+				text: String(row.text || '').slice(0, 240),
+				providerTimestamp: new Date(row.providerTimestamp).toISOString(),
+				direction: row.direction,
+			});
+		}
+		return matches;
+	}
+
+	/** Count and unread sum of the archived chats, or with `archived = false` of the inbox. */
 	private async countArchivedConversations(
 		userId: string,
 		accountId: string,
 		inboxKind: string,
 		canSeeAll = true,
+		archived = true,
 	) {
 		const query = this.conversationRepo
 			.createQueryBuilder('conversation')
@@ -5211,7 +5275,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				status: '%status@%',
 			});
 		this.joinConversationPreferences(query, userId);
-		query.andWhere(`${PREFERENCE_COALESCE('is_archived')} = true`);
+		query.andWhere(`COALESCE(${PREFERENCE_COALESCE('is_archived')}, false) = ${archived ? 'true' : 'false'}`);
 		if (inboxKind === 'channel') {
 			query.andWhere('LOWER(conversation.providerChatId) LIKE :newsletter', {
 				newsletter: '%@newsletter',

@@ -18,6 +18,13 @@ export function foldSearchText(value: string) {
 }
 
 /** Escape LIKE wildcards in user text (`%`, `_`, `\`). */
+/** Arabic-Indic (٠١٢) and Persian (۰۱۲) digits as 0-9, so "٠١٠٠" finds a number saved as 0100. */
+export function asciiDigits(value: string) {
+	return String(value || '').replace(/[٠-٩۰-۹]/g, (ch) =>
+		String(ch.charCodeAt(0) & 0xf),
+	);
+}
+
 export function escapeLike(value: string) {
 	return String(value || '').replace(/[%_\\]/g, (match) => `\\${match}`);
 }
@@ -36,8 +43,15 @@ export function foldSearchSql(column: string) {
  * Expects `contact` and `group` joined on `conversation`. One line per condition, for the reason
  * given on onlyConversationsWithMessages.
  */
-export function matchConversationSearch<T>(query: SelectQueryBuilder<T>, rawSearch: string, alias = 'conversation') {
-	const search = String(rawSearch || '').trim();
+export function matchConversationSearch<T>(
+	query: SelectQueryBuilder<T>,
+	rawSearch: string,
+	alias = 'conversation',
+	options: { messageConversationIds?: string[] } = {},
+) {
+	const search = asciiDigits(String(rawSearch || '').trim());
+	// Chats with a message containing the words (found beforehand on the messages' text index).
+	const messageConversationIds = (options.messageConversationIds || []).filter(Boolean);
 	if (!search) return query;
 	const digits = search.replace(/\D/g, '');
 	const withDigits = digits.length >= 4;
@@ -66,6 +80,7 @@ export function matchConversationSearch<T>(query: SelectQueryBuilder<T>, rawSear
 				`${foldSearchSql('group.subject')} LIKE :searchFolded`,
 				`${alias}.providerChatId ILIKE :search`,
 				`EXISTS ${samePerson}`,
+				...(messageConversationIds.length ? [`${alias}.id IN (:...searchMessageConversationIds)`] : []),
 			];
 			return `(${parts.join(' OR ')})`;
 		},
@@ -73,6 +88,7 @@ export function matchConversationSearch<T>(query: SelectQueryBuilder<T>, rawSear
 			search: `%${search}%`,
 			searchDigits: `%${digits}%`,
 			searchFolded: `%${escapeLike(foldSearchText(search))}%`,
+			searchMessageConversationIds: messageConversationIds,
 		},
 	);
 }

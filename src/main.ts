@@ -47,6 +47,10 @@ async function bootstrap() {
   app.enableCors({
     origin: corsOriginDelegate(),
     credentials: true,
+    // Let browsers reuse the preflight answer: the web app is on another origin, so every
+    // request with a token (opening one WhatsApp chat is ~8) was preceded by an OPTIONS call.
+    // Browsers cap this (Chrome: 2 hours).
+    maxAge: 86_400,
   });
 
   app.use(
