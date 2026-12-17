@@ -839,6 +839,11 @@ export interface WhatsAppMessageSearchMatch {
 	direction: string;
 }
 
+/** States a session passes through while it reconnects by itself. */
+const SEND_RECONNECT_STATES = new Set(['connecting', 'reconnecting', 'disconnected']);
+/** How long a send waits for that reconnect (the browser gives a text 30 s). */
+const SEND_RECONNECT_WAIT_MS = 15_000;
+
 @Injectable()
 export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 	private readonly logger = new Logger(WhatsAppSyncService.name);
@@ -1057,6 +1062,19 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 	connectedProvider(accountId: string): any {
 		const provider = this.providers.getProvider(accountId);
 		return provider && provider.getState() === 'connected' ? provider : null;
+	}
+
+	/**
+	 * A send that lands while the account reconnects (a network blip, WhatsApp's 515 restart)
+	 * waits a few seconds for it instead of failing at once with "not connected".
+	 */
+	private async providerForSend(accountId: string) {
+		const current = this.providers.getProvider(accountId);
+		const state = String(current?.getState?.() || '');
+		if (current && SEND_RECONNECT_STATES.has(state)) {
+			await this.providers.waitUntilConnected(accountId, SEND_RECONNECT_WAIT_MS);
+		}
+		return this.requireProvider(accountId);
 	}
 
 	private requireProvider(accountId: string) {
@@ -6970,7 +6988,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			where: { id: messageId, conversationId },
 		});
 		if (!message) throw new NotFoundException('WhatsApp message not found');
-		const provider = this.requireProvider(conversation.accountId);
+		const provider = await this.providerForSend(conversation.accountId);
 		if (!provider.capabilities.reactions) {
 			throw new BadRequestException('Message reactions are not supported');
 		}
@@ -8081,7 +8099,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			conversationId,
 		);
 		if (!accountAccess.canUse) throw new ForbiddenException('WhatsApp send access denied');
-		const provider = this.requireProvider(conversation.accountId);
+		const provider = await this.providerForSend(conversation.accountId);
 		let quoteForProvider: string | WhatsAppSendQuoteOptions | undefined = quote;
 		if (quotedProviderMessageId) {
 			const quotedRow = await this.messageRepo.findOne({
@@ -8355,7 +8373,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			conversationId,
 		);
 		if (!accountAccess.canUse) throw new ForbiddenException('WhatsApp send access denied');
-		const provider = this.requireProvider(conversation.accountId);
+		const provider = await this.providerForSend(conversation.accountId);
 		if (typeof provider.sendContact !== 'function') {
 			throw new BadRequestException('Contact send is not supported by this provider');
 		}
@@ -8510,7 +8528,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			);
 		}
 		await fs.access(absolutePath);
-		const provider = this.requireProvider(conversation.accountId);
+		const provider = await this.providerForSend(conversation.accountId);
 		let mimeGuess =
 			guessMimeFromPath(absolutePath, input.type) ||
 			(input.type === 'voice' || input.type === 'audio' ? 'audio/ogg; codecs=opus' : null);
