@@ -787,7 +787,77 @@ export function noticeText(content: any): string {
 	return '';
 }
 
+/** Label of a "native flow" button (quick reply, URL, call, copy code…): its JSON carries display_text. */
+function nativeFlowLabel(button: any): string {
+	try {
+		const params = JSON.parse(String(button?.buttonParamsJson || button?.paramsJson || '{}'));
+		return String(params?.display_text || params?.title || params?.text || '').trim();
+	} catch {
+		return '';
+	}
+}
+
+/** Header media of a business message, with the words as its caption. */
+function withHeaderMedia(header: any, words: string, contextInfo: any): any {
+	if (header?.imageMessage) return { imageMessage: { ...header.imageMessage, caption: words || header.imageMessage.caption, contextInfo } };
+	if (header?.videoMessage) return { videoMessage: { ...header.videoMessage, caption: words || header.videoMessage.caption, contextInfo } };
+	if (header?.documentMessage) {
+		return { documentMessage: { ...header.documentMessage, caption: words || header.documentMessage.caption, contextInfo } };
+	}
+	if (header?.locationMessage) return { locationMessage: { ...header.locationMessage, comment: words, contextInfo } };
+	return words ? { extendedTextMessage: { text: words, contextInfo } } : null;
+}
+
+const joinWords = (parts: string[], buttons: string[]) =>
+	[...parts.map((part) => String(part || '').trim()), buttons.length ? buttons.map((label) => `▸ ${label}`).join('\n') : '']
+		.filter(Boolean)
+		.join('\n\n');
+
+/**
+ * A business "interactive" message (also the newer template format): header, body, footer and
+ * native-flow buttons, or a carousel of such cards. Flattened to text (+ header media) with the
+ * buttons as "▸ label" lines, which the chat draws as buttons.
+ */
+export function flattenInteractiveMessage(message: any, contextInfo?: any): any {
+	if (!message || typeof message !== 'object') return null;
+	const ctx = contextInfo || message.contextInfo || undefined;
+	const buttons = (message.nativeFlowMessage?.buttons || []).map(nativeFlowLabel).filter(Boolean);
+	const cards = (message.carouselMessage?.cards || [])
+		.map((card: any) =>
+			[card?.header?.title, card?.body?.text, card?.footer?.text].map((x) => String(x || '').trim()).filter(Boolean).join('\n'),
+		)
+		.filter(Boolean);
+	const words = joinWords(
+		[message.header?.title, message.header?.subtitle, message.body?.text, ...cards, message.footer?.text],
+		buttons,
+	);
+	return withHeaderMedia(message.header, words, ctx);
+}
+
+/** Older business messages: buttons message and list message. */
+export function flattenButtonsMessage(message: any): any {
+	if (!message || typeof message !== 'object') return null;
+	const buttons = (message.buttons || [])
+		.map((b: any) => String(b?.buttonText?.displayText || '').trim() || nativeFlowLabel(b?.nativeFlowInfo))
+		.filter(Boolean);
+	const words = joinWords([message.text, message.contentText, message.footerText], buttons);
+	return withHeaderMedia(message, words, message.contextInfo || undefined);
+}
+
+export function flattenListMessage(message: any): any {
+	if (!message || typeof message !== 'object') return null;
+	const rows = (message.sections || []).flatMap((section: any) =>
+		(section?.rows || []).map((row: any) => String(row?.title || '').trim()).filter(Boolean),
+	);
+	const words = joinWords([message.title, message.description, message.footerText], rows.length ? rows : [message.buttonText].filter(Boolean));
+	return words ? { extendedTextMessage: { text: words, contextInfo: message.contextInfo || undefined } } : null;
+}
+
 export function flattenTemplateMessage(template: any): any {
+	if (template?.interactiveMessageTemplate) {
+		const flat = flattenInteractiveMessage(template.interactiveMessageTemplate, template.contextInfo || undefined);
+		if (flat) return flat;
+	}
 	const t = template?.hydratedTemplate || template?.hydratedFourRowTemplate || template?.fourRowTemplate || null;
 	if (!t) return null;
 	const textOf = (value: any) =>
@@ -827,6 +897,18 @@ function unwrapMessageContent(message: any): any {
 		const flat = flattenTemplateMessage(message.templateMessage);
 		if (flat) return flat;
 	}
+	if (message.interactiveMessage) {
+		const flat = flattenInteractiveMessage(message.interactiveMessage);
+		if (flat) return flat;
+	}
+	if (message.buttonsMessage) {
+		const flat = flattenButtonsMessage(message.buttonsMessage);
+		if (flat) return flat;
+	}
+	if (message.listMessage) {
+		const flat = flattenListMessage(message.listMessage);
+		if (flat) return flat;
+	}
 	return (
 		message.ephemeralMessage?.message ||
 		message.viewOnceMessage?.message ||
@@ -837,6 +919,8 @@ function unwrapMessageContent(message: any): any {
 		// newer wrappers: animated (Lottie) stickers from the sticker store, @mentions of a group,
 		// messages addressed to a bot, and a child of an album / grouped message
 		message.lottieStickerMessage?.message ||
+		// a sticker with sound (see baileys-proto-extras)
+		message.audioStickerMessage?.message ||
 		message.groupMentionedMessage?.message ||
 		message.botInvokeMessage?.message ||
 		message.associatedChildMessage?.message ||
@@ -935,8 +1019,18 @@ function messageText(message: any): string {
 	);
 }
 
+/** The sound of a sticker with sound: inside the sticker, or next to it. */
+export function stickerAudioOf(content: any): any {
+	if (!content?.stickerMessage) return null;
+	return content.stickerMessage.audioMessage || content.audioMessage || null;
+}
+
+/** Media id of a sticker's sound: the message id with this suffix. */
+export const STICKER_AUDIO_SUFFIX = ':sticker-audio';
+
 function detectType(message: any): string {
 	if (!message) return 'text';
+	if (message.stickerMessage) return 'sticker';
 	if (message.imageMessage) return 'image';
 	if (message.videoMessage || message.ptvMessage) return 'video';
 	if (message.audioMessage) return message.audioMessage.ptt ? 'ptt' : 'audio';
@@ -3193,7 +3287,8 @@ export class BaileysProvider implements WhatsAppProvider {
 		if (!remoteJid || !id || (!raw?.message && !viewOnceStub)) return null;
 		if (isStatusBroadcastJid(remoteJid)) return null;
 
-		const content = viewOnceStub ? {} : unwrapMessageContent(raw.message);
+		// deep: a template or sound sticker inside a disappearing-message wrapper
+		const content = viewOnceStub ? {} : deepUnwrapMessageContent(raw.message);
 		if (!viewOnceStub && isControlOnlyContent(content)) return null;
 		let type = viewOnceStub ? 'view_once' : detectType(content);
 		let text: string | null = messageText(content) || (type === 'notice' ? noticeText(content) : null) || null;
@@ -3202,12 +3297,14 @@ export class BaileysProvider implements WhatsAppProvider {
 		const attachments = [];
 		if (['image', 'video', 'audio', 'ptt', 'document', 'sticker'].includes(type)) {
 			const media =
-				content.imageMessage ||
-				content.videoMessage ||
-				content.ptvMessage ||
-				content.audioMessage ||
-				content.documentMessage ||
-				content.stickerMessage;
+				type === 'sticker'
+					? content.stickerMessage
+					: content.imageMessage ||
+						content.videoMessage ||
+						content.ptvMessage ||
+						content.audioMessage ||
+						content.documentMessage ||
+						content.stickerMessage;
 			attachments.push({
 				type,
 				mimeType: media?.mimetype || null,
@@ -3215,6 +3312,17 @@ export class BaileysProvider implements WhatsAppProvider {
 				fileSizeBytes: Number(media?.fileLength) || null,
 				providerMediaId: id,
 			});
+			// a sticker with sound: the clip is a second attachment, downloaded on its own
+			const sound = type === 'sticker' ? stickerAudioOf(content) : null;
+			if (sound) {
+				attachments.push({
+					type: 'audio',
+					mimeType: sound.mimetype || 'audio/ogg; codecs=opus',
+					fileName: 'sticker-sound',
+					fileSizeBytes: Number(sound.fileLength) || null,
+					providerMediaId: `${id}${STICKER_AUDIO_SUFFIX}`,
+				});
+			}
 		}
 		if (
 			!viewOnceStub &&
@@ -5265,7 +5373,10 @@ export class BaileysProvider implements WhatsAppProvider {
 		options: { rawHint?: any; toFile?: string; allowPhoneRequest?: boolean } = {},
 	) {
 		await this.waitUntilConnected();
-		const id = String(providerMessageId || '').trim();
+		const requested = String(providerMessageId || '').trim();
+		// the sound of a sticker with sound: same message, its clip instead of its picture
+		const stickerSound = requested.endsWith(STICKER_AUDIO_SUFFIX);
+		const id = stickerSound ? requested.slice(0, -STICKER_AUDIO_SUFFIX.length) : requested;
 		if (!id) throw new Error('Media message id is required');
 
 		let raw = this.rawByMessageId.get(id);
@@ -5299,6 +5410,23 @@ export class BaileysProvider implements WhatsAppProvider {
 		}
 		if (!raw?.message) {
 			throw new Error('Media message is not available in the current session cache');
+		}
+		if (stickerSound) {
+			const sound = stickerAudioOf(deepUnwrapMessageContent(raw.message));
+			if (!sound) throw new Error('This sticker has no sound');
+			const baileys = (await loadBaileysModule()) as any;
+			const downloaded = await downloadLinkedDeviceMedia(
+				{ key: raw.key, messageTimestamp: raw.messageTimestamp, message: { audioMessage: sound } },
+				{ id, toFile: options.toFile || null },
+				{
+					downloadContentFromMessage: baileys.downloadContentFromMessage,
+					getUrlFromDirectPath: baileys.getUrlFromDirectPath,
+					logger: this.logger,
+				},
+			);
+			if (downloaded.filePath) return { filePath: downloaded.filePath };
+			if (!downloaded.data?.length) throw new Error('Baileys returned empty media');
+			return { data: downloaded.data };
 		}
 
 		const baileys = await loadBaileysModule();

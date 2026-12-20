@@ -47,6 +47,8 @@ function unwrapBaileysContent(message: any): any {
 		message.viewOnceMessageV2Extension?.message ||
 		message.documentWithCaptionMessage?.message ||
 		message.editedMessage?.message ||
+		// a sticker with sound (see providers/baileys-proto-extras)
+		message.audioStickerMessage?.message ||
 		message
 	);
 }
@@ -281,7 +283,10 @@ export function sanitizeBaileysWaMessage(raw: any) {
 		message.documentMessage = sanitizeBaileysMediaNode(content.documentMessage);
 	}
 	if (content.stickerMessage) {
-		message.stickerMessage = sanitizeBaileysMediaNode(content.stickerMessage);
+		const sticker = sanitizeBaileysMediaNode(content.stickerMessage) as Record<string, unknown>;
+		// the sound of a sticker with sound, kept so it can be downloaded after a restart
+		if (content.stickerMessage.audioMessage) sticker.audioMessage = sanitizeBaileysMediaNode(content.stickerMessage.audioMessage);
+		message.stickerMessage = sticker;
 	}
 	if (source.message.ephemeralMessage) {
 		return baileysEnvelope(source, { ephemeralMessage: { message } });
@@ -300,7 +305,11 @@ export function reviveBaileysWaMessage(raw: any) {
 	if (content.documentMessage) {
 		revived.documentMessage = reviveBaileysMediaNode(content.documentMessage);
 	}
-	if (content.stickerMessage) revived.stickerMessage = reviveBaileysMediaNode(content.stickerMessage);
+	if (content.stickerMessage) {
+		const sticker = reviveBaileysMediaNode(content.stickerMessage);
+		if (content.stickerMessage.audioMessage) sticker.audioMessage = reviveBaileysMediaNode(content.stickerMessage.audioMessage);
+		revived.stickerMessage = sticker;
+	}
 	if (!Object.keys(revived).length) return null;
 	const message = raw.message.ephemeralMessage
 		? { ephemeralMessage: { message: revived } }
