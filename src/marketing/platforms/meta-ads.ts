@@ -1,6 +1,7 @@
 import { createHmac } from 'crypto';
 import type { ActiveCampaign } from '../logic/guard';
 import { AdAccount, AdsPlatform, callJson, CampaignDraft, CreatedCampaign, Fetcher, MetricRow, PlatformError, PlatformStatus, TestStep, toMinor } from './types';
+import { say } from '../lang';
 
 export type MetaCredentials = { accessToken: string; appSecret?: string; accountId: string; pageId?: string; pixelId?: string; igUserId?: string; version?: string };
 export const META_VERSION = 'v27.0';
@@ -27,10 +28,10 @@ const GOALS: Record<CampaignDraft['objective'], { objective: string; goal: strin
 export function metaError(status: number, error: any): PlatformError {
 	const code = Number(error?.code);
 	const detail = String(error?.error_user_msg || error?.message || `HTTP ${status}`).slice(0, 400);
-	if (code === 190 || code === 102 || status === 401) return new PlatformError('token', 'ميتا رفضت مفتاح الربط، غالباً لأنه خلص. اعمل مفتاح جديد من تبويب الربط.', detail);
-	if (code === 10 || (code >= 200 && code < 300)) return new PlatformError('permission', 'المفتاح مش معاه الصلاحية دي. راجع خطوة الصلاحيات في تبويب الربط.', detail);
-	if ([4, 17, 32, 613].includes(code) || (code >= 80000 && code < 80015) || status === 429) return new PlatformError('busy', 'ميتا طلبت نهدّي الطلبات. استنى ربع ساعة وجرّب تاني.', detail);
-	return new PlatformError('request', 'ميتا رفضت الطلب.', detail);
+	if (code === 190 || code === 102 || status === 401) return new PlatformError('token', say('ميتا رفضت مفتاح الربط، غالباً لأنه خلص. اعمل مفتاح جديد من تبويب الربط.', 'Meta refused the access token, most likely because it expired. Make a new one in the Connect tab.'), detail);
+	if (code === 10 || (code >= 200 && code < 300)) return new PlatformError('permission', say('المفتاح مش معاه الصلاحية دي. راجع خطوة الصلاحيات في تبويب الربط.', 'The token does not have this permission. Check the permissions step in the Connect tab.'), detail);
+	if ([4, 17, 32, 613].includes(code) || (code >= 80000 && code < 80015) || status === 429) return new PlatformError('busy', say('ميتا طلبت نهدّي الطلبات. استنى ربع ساعة وجرّب تاني.', 'Meta asked us to slow down. Wait 15 minutes and try again.'), detail);
+	return new PlatformError('request', say('ميتا رفضت الطلب.', 'Meta refused the request.'), detail);
 }
 
 /** Meta Marketing API. The access token goes in a header, never in a link. */
@@ -68,7 +69,7 @@ export class MetaAds implements AdsPlatform {
 			after = body.paging?.next ? body.paging?.cursors?.after : undefined;
 			if (!after) return rows;
 		}
-		throw new PlatformError('request', 'الحساب فيه بيانات أكتر من اللي نقدر نقراها مرة واحدة. قلّل الفترة.');
+		throw new PlatformError('request', say('الحساب فيه بيانات أكتر من اللي نقدر نقراها مرة واحدة. قلّل الفترة.', 'The account has more data than we can read at once. Choose a shorter period.'));
 	}
 
 	async account(): Promise<AdAccount> {
@@ -87,15 +88,15 @@ export class MetaAds implements AdsPlatform {
 				return false;
 			}
 		};
-		if (!(await run('المفتاح شغال', async () => `متصل باسم ${(await this.call('GET', 'me', { fields: 'id,name' })).name || 'الحساب'}`, 'اعمل مفتاح جديد والصقه هنا.'))) return steps;
-		if (!(await run('حساب الإعلانات مفتوح لينا', async () => {
+		if (!(await run(say('المفتاح شغال', 'The token works'), async () => say(`متصل باسم ${(await this.call('GET', 'me', { fields: 'id,name' })).name || 'الحساب'}`, `Connected as ${(await this.call('GET', 'me', { fields: 'id,name' })).name || 'the account'}`), say('اعمل مفتاح جديد والصقه هنا.', 'Make a new token and paste it here.')))) return steps;
+		if (!(await run(say('حساب الإعلانات مفتوح لينا', 'The ad account is open to us'), async () => {
 			const a = await this.account();
-			return `${a.name}، العملة ${a.currency}، التوقيت ${a.timezone}`;
-		}, 'اتأكد من رقم الحساب، وإن المستخدم متضاف عليه.'))) return steps;
-		await run('قراءة الأرقام', async () => {
+			return say(`${a.name}، العملة ${a.currency}، التوقيت ${a.timezone}`, `${a.name}, currency ${a.currency}, time zone ${a.timezone}`);
+		}, say('اتأكد من رقم الحساب، وإن المستخدم متضاف عليه.', 'Check the account ID, and that the user is added to it.')))) return steps;
+		await run(say('قراءة الأرقام', 'Reading the numbers'), async () => {
 			await this.call('GET', `${this.act}/insights`, { fields: 'spend', date_preset: 'last_7d' });
-			return 'الأرقام بتتقري';
-		}, 'ضيف صلاحية ads_read للمفتاح.');
+			return say('الأرقام بتتقري', 'The numbers can be read');
+		}, say('ضيف صلاحية ads_read للمفتاح.', 'Add the ads_read permission to the token.'));
 		return steps;
 	}
 
@@ -103,9 +104,9 @@ export class MetaAds implements AdsPlatform {
 	async testWrite(): Promise<TestStep> {
 		try {
 			await this.call('POST', `${this.act}/campaigns`, { name: 'validation only', objective: 'OUTCOME_TRAFFIC', status: 'PAUSED', special_ad_categories: [], is_adset_budget_sharing_enabled: false, execution_options: ['validate_only'] });
-			return { name: 'صلاحية الإنشاء', ok: true, detail: 'ميتا وافقت على تجربة وهمية، وما اتعملش أي حملة.' };
+			return { name: say('صلاحية الإنشاء', 'Create permission'), ok: true, detail: say('ميتا وافقت على تجربة وهمية، وما اتعملش أي حملة.', 'Meta accepted a dry run, and no campaign was created.') };
 		} catch (error: any) {
-			return { name: 'صلاحية الإنشاء', ok: false, detail: [error?.message, error?.detail].filter(Boolean).join(' '), fix: 'ضيف صلاحية ads_management للمفتاح.' };
+			return { name: say('صلاحية الإنشاء', 'Create permission'), ok: false, detail: [error?.message, error?.detail].filter(Boolean).join(' '), fix: say('ضيف صلاحية ads_management للمفتاح.', 'Add the ads_management permission to the token.') };
 		}
 	}
 
@@ -239,9 +240,9 @@ export class MetaAds implements AdsPlatform {
 		for (let i = 0; i < 10; i++) {
 			const { status_code: state } = await this.call('GET', container.id, { fields: 'status_code' });
 			if (state === 'FINISHED') return String((await this.call('POST', `${igUserId}/media_publish`, { creation_id: container.id })).id);
-			if (state === 'ERROR' || state === 'EXPIRED') throw new PlatformError('request', 'إنستجرام ما قدرش يجهز الصورة. اتأكد إن اللينك مفتوح للكل وإن الصورة JPEG.');
+			if (state === 'ERROR' || state === 'EXPIRED') throw new PlatformError('request', say('إنستجرام ما قدرش يجهز الصورة. اتأكد إن اللينك مفتوح للكل وإن الصورة JPEG.', 'Instagram could not prepare the picture. Make sure the link is public and the picture is a JPEG.'));
 			await wait(3000);
 		}
-		throw new PlatformError('busy', 'إنستجرام لسه بيجهز الصورة. راجع حسابك قبل ما تحاول تاني عشان ما تتنشرش مرتين.');
+		throw new PlatformError('busy', say('إنستجرام لسه بيجهز الصورة. راجع حسابك قبل ما تحاول تاني عشان ما تتنشرش مرتين.', 'Instagram is still preparing the picture. Check your account before trying again so it is not posted twice.'));
 	}
 }

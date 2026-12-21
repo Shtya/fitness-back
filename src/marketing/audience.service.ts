@@ -9,6 +9,7 @@ import { dedupeEvents, normalizeEmail, normalizePhone, websiteEvent, whatsappPur
 import { inspectSeo } from './logic/seo';
 import { Ctx, fail, MarketingService } from './marketing.service';
 import { MarketingStore, Row } from './marketing.store';
+import { say } from './lang';
 
 export const STAGES = ['new', 'talking', 'interested', 'won', 'lost'];
 const EVENTS = ['PageView', 'ViewContent', 'Lead', 'Contact', 'InitiateCheckout', 'Purchase'];
@@ -42,25 +43,25 @@ export class AudienceService {
 
 	private async lead(c: Ctx, id: string) {
 		const row = await this.store.get('mkt_leads', c.workspace.id, id);
-		return row.project_id === c.project.id ? row : fail('not_found', 'العميل ده مش من المشروع المفتوح.', 404);
+		return row.project_id === c.project.id ? row : fail('not_found', say('العميل ده مش من المشروع المفتوح.', 'This lead is not from the open project.'), 404);
 	}
 
 	private readLead(body: any): Row {
 		const out: Row = {};
-		if (body?.name !== undefined) out.name = String(body.name).trim().slice(0, 160) || fail('name_required', 'اكتب اسم العميل.');
+		if (body?.name !== undefined) out.name = String(body.name).trim().slice(0, 160) || fail('name_required', say('اكتب اسم العميل.', 'Write the lead name.'));
 		if (body?.phone !== undefined) {
 			out.phone = body.phone ? normalizePhone(body.phone) : null;
-			if (body.phone && !out.phone) fail('bad_phone', 'رقم التليفون مش مظبوط.');
+			if (body.phone && !out.phone) fail('bad_phone', say('رقم التليفون مش مظبوط.', 'The phone number is not valid.'));
 		}
 		if (body?.email !== undefined) {
 			out.email = body.email ? normalizeEmail(body.email) : null;
-			if (body.email && !out.email) fail('bad_email', 'الإيميل مش مظبوط.');
+			if (body.email && !out.email) fail('bad_email', say('الإيميل مش مظبوط.', 'The email is not valid.'));
 		}
 		if (body?.notes !== undefined) out.notes = String(body.notes || '').slice(0, 5000);
 		if (body?.source !== undefined) out.source = String(body.source || 'manual').slice(0, 60);
 		if (body?.follow_up_at !== undefined) {
 			out.follow_up_at = body.follow_up_at ? new Date(body.follow_up_at) : null;
-			if (out.follow_up_at && Number.isNaN(+out.follow_up_at)) fail('bad_date', 'ميعاد المتابعة مش مظبوط.');
+			if (out.follow_up_at && Number.isNaN(+out.follow_up_at)) fail('bad_date', say('ميعاد المتابعة مش مظبوط.', 'The follow-up time is not valid.'));
 		}
 		return out;
 	}
@@ -78,16 +79,16 @@ export class AudienceService {
 
 	async moveLead(c: Ctx, id: string, body: any) {
 		const lead = await this.lead(c, id);
-		const stage = STAGES.includes(body?.stage) ? body.stage : fail('bad_stage', 'المرحلة دي مش موجودة.');
+		const stage = STAGES.includes(body?.stage) ? body.stage : fail('bad_stage', say('المرحلة دي مش موجودة.', 'That stage does not exist.'));
 		if (stage === lead.stage && stage !== 'won') return { lead, conversion: null };
 		const patch: Row = { stage };
 		if (stage === 'won') {
 			const value = Number(body?.valueMinor ?? lead.value_minor ?? c.project.brief?.priceMinor);
-			if (!Number.isInteger(value) || value < 0) fail('value_required', 'اكتب قيمة البيعة.');
+			if (!Number.isInteger(value) || value < 0) fail('value_required', say('اكتب قيمة البيعة.', 'Write the sale value.'));
 			Object.assign(patch, { value_minor: value, currency: c.settings.currency, won_at: lead.won_at || new Date() });
 		} else if (lead.stage === 'won') patch.won_at = null;
 		const row = await this.store.update('mkt_leads', { id: lead.id, stage: lead.stage }, patch);
-		if (!row) fail('changed', 'العميل اتحرك من مكان تاني. حدّث الصفحة.', 409);
+		if (!row) fail('changed', say('العميل اتحرك من مكان تاني. حدّث الصفحة.', 'The lead was moved elsewhere. Refresh the page.'), 409);
 		await this.store.insert('mkt_lead_events', { workspace_id: c.workspace.id, lead_id: id, kind: 'stage', data: { from: lead.stage, to: stage } });
 		const conversion = stage === 'won' && row.ctwa_clid && !c.project.is_demo ? await this.reportWhatsappSale(c, row) : null;
 		return { lead: row, conversion };
@@ -101,7 +102,7 @@ export class AudienceService {
 		const lead = await this.lead(c, id);
 		const granted = body?.granted === true;
 		const source = String(body?.source || '').trim().slice(0, 500);
-		if (granted && !source) fail('source_required', 'اكتب العميل وافق إزاي وإمتى، عشان يبقى عندك إثبات.');
+		if (granted && !source) fail('source_required', say('اكتب العميل وافق إزاي وإمتى، عشان يبقى عندك إثبات.', 'Write how and when the lead agreed, so you have proof.'));
 		return this.store.insert('mkt_consents', { workspace_id: c.workspace.id, lead_id: lead.id, channel: 'whatsapp', granted, source });
 	}
 
@@ -116,7 +117,7 @@ export class AudienceService {
 	async suggestReply(c: Ctx, id: string, body: any) {
 		const lead = await this.lead(c, id);
 		const message = String(body?.message || '').trim().slice(0, 3000);
-		if (c.project.is_demo) return { replies: [{ label: 'تجريبي: قصير', text: 'أهلاً بيك. السعر 1,200 جنيه لـ5 وجبات شامل التوصيل. تحب نبدأ من يوم إيه؟' }, { label: 'تجريبي: مطمئن', text: 'أهلاً، ابدأ بأسبوع واحد بس من غير أي التزام. أبعتلك المنيو؟' }] };
+		if (c.project.is_demo) return { replies: [{ label: say('تجريبي: قصير', 'Practice: short'), text: say('أهلاً بيك. السعر 1,200 جنيه لـ5 وجبات شامل التوصيل. تحب نبدأ من يوم إيه؟', 'Hello! The price is 1,200 EGP for 5 meals including delivery. Which day would you like to start?') }, { label: say('تجريبي: مطمئن', 'Practice: reassuring'), text: say('أهلاً، ابدأ بأسبوع واحد بس من غير أي التزام. أبعتلك المنيو؟', 'Hello, start with just one week, no commitment. Shall I send you the menu?') }] };
 		return this.ai.json(c.workspace, {
 			purpose: 'reply',
 			task: 'task',
@@ -129,9 +130,9 @@ export class AudienceService {
 
 	/** New people from the official WhatsApp connection. The ad click id was already stored with their first message. */
 	async importWhatsapp(c: Ctx) {
-		if (c.project.is_demo) fail('demo_only', 'المشروع التجريبي مش بيقرا عملاءك الحقيقيين. افتح مشروعك.');
+		if (c.project.is_demo) fail('demo_only', say('المشروع التجريبي مش بيقرا عملاءك الحقيقيين. افتح مشروعك.', 'The practice project does not read your real leads. Open your project.'));
 		const [wa] = await this.integrations.whatsapp(c);
-		if (!wa) fail('not_connected', 'واتساب الرسمي مش متوصل. وصّله من صفحة واتساب الأول.', 409);
+		if (!wa) fail('not_connected', say('واتساب الرسمي مش متوصل. وصّله من صفحة واتساب الأول.', 'Official WhatsApp is not connected. Connect it from the WhatsApp page first.'), 409);
 		const rows = await this.store.sql(
 			`SELECT v.wa_id, v.display_name, v.created_at, r.ref FROM meta_whatsapp_conversations v
 			 LEFT JOIN LATERAL (SELECT m.raw_payload->'referral' AS ref FROM meta_whatsapp_messages m WHERE m.conversation_id = v.id AND m.raw_payload->'referral' IS NOT NULL ORDER BY m.created_at LIMIT 1) r ON true
@@ -156,10 +157,10 @@ export class AudienceService {
 	private async reportWhatsappSale(c: Ctx, lead: Row) {
 		const cred = await this.integrations.credentials(c, 'meta').catch((): null => null);
 		const [wa] = await this.integrations.whatsapp(c);
-		if (!cred?.whatsappDatasetId || !wa?.waba_id) return { sent: false, reason: 'البيعة اتسجلت هنا. عشان توصل لميتا كمان، ضيف رقم Dataset بتاع واتساب في ربط ميتا.' };
+		if (!cred?.whatsappDatasetId || !wa?.waba_id) return { sent: false, reason: say('البيعة اتسجلت هنا. عشان توصل لميتا كمان، ضيف رقم Dataset بتاع واتساب في ربط ميتا.', 'The sale is recorded here. To send it to Meta too, add the WhatsApp dataset ID in the Meta connection.') };
 		const eventId = `lead-${lead.id}`;
 		const log = await this.store.insertOnce('mkt_tracking_events', { workspace_id: c.workspace.id, project_id: c.project.id, event_name: 'Purchase', event_id: eventId, source: 'whatsapp', value_minor: lead.value_minor, currency: lead.currency });
-		if (!log) return { sent: false, reason: 'البيعة دي اتبعتت لميتا قبل كده.' };
+		if (!log) return { sent: false, reason: say('البيعة دي اتبعتت لميتا قبل كده.', 'This sale was already sent to Meta.') };
 		try {
 			await (await this.integrations.meta(c)).sendEvents(cred.whatsappDatasetId, [whatsappPurchaseEvent({ ctwaClid: lead.ctwa_clid, wabaId: wa.waba_id, valueMinor: lead.value_minor, currency: lead.currency, eventId })]);
 			await this.store.update('mkt_tracking_events', { id: log.id }, { sent_status: 'sent' });
@@ -169,7 +170,7 @@ export class AudienceService {
 			// Removed so that marking the sale again retries it. The event id keeps Meta from counting it twice.
 			await this.store.remove('mkt_tracking_events', c.workspace.id, log.id);
 			this.logger.warn(`WhatsApp purchase event failed: ${reason}`);
-			return { sent: false, reason: `البيعة اتسجلت هنا بس ما وصلتش لميتا: ${reason}` };
+			return { sent: false, reason: say(`البيعة اتسجلت هنا بس ما وصلتش لميتا: ${reason}`, `The sale is recorded here but did not reach Meta: ${reason}`) };
 		}
 	}
 
@@ -234,7 +235,7 @@ export class AudienceService {
 	/* ---------- Instagram ---------- */
 	private async instagram(c: Ctx) {
 		const cred = await this.integrations.credentials(c, 'meta');
-		if (!cred?.igUserId) fail('no_instagram', 'اكتب رقم حساب إنستجرام الاحترافي في ربط ميتا الأول.', 409);
+		if (!cred?.igUserId) fail('no_instagram', say('اكتب رقم حساب إنستجرام الاحترافي في ربط ميتا الأول.', 'Enter the Instagram professional account ID in the Meta connection first.'), 409);
 		return { id: cred.igUserId as string, meta: await this.integrations.meta(c) };
 	}
 
@@ -246,19 +247,19 @@ export class AudienceService {
 
 	/** Public and immediate, so the screen asks for a separate confirmation first. */
 	async publish(c: Ctx, contentId: string, body: any) {
-		if (body?.confirm !== true) fail('confirm_required', 'محتاجين تأكيدك قبل النشر.');
+		if (body?.confirm !== true) fail('confirm_required', say('محتاجين تأكيدك قبل النشر.', 'We need your confirmation before publishing.'));
 		const item = await this.store.get('mkt_content_items', c.workspace.id, contentId);
-		if (item.project_id !== c.project.id || item.kind !== 'post') fail('bad_kind', 'النشر على إنستجرام للبوستات بس.');
-		if (!['approved', 'scheduled'].includes(item.status)) fail('not_approved', 'وافق على البوست الأول.');
+		if (item.project_id !== c.project.id || item.kind !== 'post') fail('bad_kind', say('النشر على إنستجرام للبوستات بس.', 'Only posts can be published to Instagram.'));
+		if (!['approved', 'scheduled'].includes(item.status)) fail('not_approved', say('وافق على البوست الأول.', 'Approve the post first.'));
 		if (c.project.is_demo) return this.store.update('mkt_content_items', { id: item.id }, { status: 'published', published_at: new Date(), published_ref: 'demo' });
-		if (!item.meta?.image_url) fail('no_image', 'إنستجرام محتاج صورة. ضيف لينك صورة JPEG مفتوح للكل.');
+		if (!item.meta?.image_url) fail('no_image', say('إنستجرام محتاج صورة. ضيف لينك صورة JPEG مفتوح للكل.', 'Instagram needs a picture. Add a public link to a JPEG.'));
 		const { id, meta } = await this.instagram(c);
 		const locked = await this.store.update('mkt_content_items', { id: item.id, status: item.status }, { status: 'publishing' });
-		if (!locked) fail('busy', 'البوست بيتنشر دلوقتي.', 409);
+		if (!locked) fail('busy', say('البوست بيتنشر دلوقتي.', 'The post is being published now.'), 409);
 		try {
 			return await platformCall(async () => {
 				const limit = await meta.instagramLimit(id);
-				if (limit && limit.left < 1) fail('limit', `وصلت لحد النشر في 24 ساعة (${limit.total}). جرّب بكرة.`, 429);
+				if (limit && limit.left < 1) fail('limit', say(`وصلت لحد النشر في 24 ساعة (${limit.total}). جرّب بكرة.`, `You reached the 24-hour publishing limit (${limit.total}). Try tomorrow.`), 429);
 				const ref = await meta.instagramPublish(id, { imageUrl: item.meta.image_url, caption: item.body });
 				await this.store.audit(c.workspace.id, c.userId, 'content.instagram_publish', item.title, null, { mediaId: ref });
 				return this.store.update('mkt_content_items', { id: item.id }, { status: 'published', published_at: new Date(), published_ref: ref });
@@ -272,9 +273,9 @@ export class AudienceService {
 	/* ---------- Search engines ---------- */
 	async seo(c: Ctx, url: string) {
 		const target = String(url || c.project.brief?.saleLink || '').trim();
-		if (!target) fail('link_required', 'اكتب لينك الصفحة.');
+		if (!target) fail('link_required', say('اكتب لينك الصفحة.', 'Write the page link.'));
 		const started = Date.now();
-		const page = await safeFetch(target).catch(error => fail('page_failed', `الصفحة ما فتحتش: ${error?.message || 'مفيش رد'}`, 422));
+		const page = await safeFetch(target).catch(error => fail('page_failed', say(`الصفحة ما فتحتش: ${error?.message || 'مفيش رد'}`, `The page did not open: ${error?.message || 'no response'}`), 422));
 		return inspectSeo(page, Date.now() - started);
 	}
 }

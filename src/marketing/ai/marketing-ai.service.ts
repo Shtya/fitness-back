@@ -6,6 +6,7 @@ import type { z } from 'zod';
 import { MarketingStore } from '../marketing.store';
 import { mergeSettings } from '../logic/settings';
 import { SYSTEM } from './prompts';
+import { lang, say } from '../lang';
 
 /** USD per million tokens (platform.claude.com pricing page, read 21 Dec 2026). */
 const PRICES: Record<string, { input: number; output: number; cacheRead: number }> = {
@@ -71,10 +72,10 @@ export class MarketingAiService {
 	}
 
 	private async assertReady(workspace: any) {
-		if (!this.configured()) throw new MarketingAiError('ai_not_configured', 'المساعد مش متوصل، لأن مفتاح Claude مش موجود على السيرفر. ضيف ANTHROPIC_API_KEY في ملف .env وشغّل السيرفر تاني، أو جرّب المشروع التجريبي.');
+		if (!this.configured()) throw new MarketingAiError('ai_not_configured', say('المساعد مش متوصل، لأن مفتاح Claude مش موجود على السيرفر. ضيف ANTHROPIC_API_KEY في ملف .env وشغّل السيرفر تاني، أو جرّب المشروع التجريبي.', 'The assistant is not connected because the Claude key is not on the server. Add ANTHROPIC_API_KEY to the .env file and restart the server, or try the practice project.'));
 		const cap = mergeSettings(workspace.settings).aiMonthlyCapUsd;
 		const { costUsd } = await this.usage(workspace.id);
-		if (costUsd >= cap) throw new MarketingAiError('ai_cap_reached', `وصلت لسقف المساعد الشهري (${cap}$). زوّد السقف من الإعدادات أو استنى أول الشهر.`, 402);
+		if (costUsd >= cap) throw new MarketingAiError('ai_cap_reached', say(`وصلت لسقف المساعد الشهري (${cap}$). زوّد السقف من الإعدادات أو استنى أول الشهر.`, `You reached the assistant's monthly cap ($${cap}). Raise it in settings or wait for the new month.`), 402);
 	}
 
 	private async request(workspace: any, purpose: string, params: any) {
@@ -82,7 +83,7 @@ export class MarketingAiService {
 		let message: any;
 		try {
 			message = await this.client.beta.messages
-				.stream({ ...params, system: [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }], betas: [FALLBACK_BETA], fallbacks: 'default' } as any)
+				.stream({ ...params, system: [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }, ...(lang() === 'en' ? [{ type: 'text', text: 'The owner reads this page in English. Write every value in plain, simple English instead of Arabic, and start any forecast with "Estimate:".' }] : [])], betas: [FALLBACK_BETA], fallbacks: 'default' } as any)
 				.finalMessage();
 		} catch (error) {
 			throw this.explain(error);
@@ -97,22 +98,22 @@ export class MarketingAiService {
 			searches: message.usage?.server_tool_use?.web_search_requests || 0,
 			cost_usd: usageCost(message.model || params.model, message.usage).toFixed(6),
 		});
-		if (message.stop_reason === 'refusal') throw new MarketingAiError('ai_refused', 'المساعد رفض يكتب الجزء ده. غيّر صياغة الطلب وجرّب تاني.', 422);
-		if (message.stop_reason === 'max_tokens') throw new MarketingAiError('ai_too_long', 'الرد كان أطول من المسموح واتقطع. جرّب تاني بطلب أصغر.', 502);
+		if (message.stop_reason === 'refusal') throw new MarketingAiError('ai_refused', say('المساعد رفض يكتب الجزء ده. غيّر صياغة الطلب وجرّب تاني.', 'The assistant declined to write this part. Rephrase the request and try again.'), 422);
+		if (message.stop_reason === 'max_tokens') throw new MarketingAiError('ai_too_long', say('الرد كان أطول من المسموح واتقطع. جرّب تاني بطلب أصغر.', 'The answer was too long and got cut off. Try again with a smaller request.'), 502);
 		return message;
 	}
 
 	private explain(error: any) {
 		if (error instanceof Anthropic.AuthenticationError || error instanceof Anthropic.PermissionDeniedError)
-			return new MarketingAiError('ai_key_rejected', 'Claude رفض المفتاح. راجع ANTHROPIC_API_KEY في ملف .env.');
-		if (error instanceof Anthropic.RateLimitError) return new MarketingAiError('ai_busy', 'في طلبات كتير على المساعد دلوقتي. استنى دقيقة وجرّب تاني.', 429);
+			return new MarketingAiError('ai_key_rejected', say('Claude رفض المفتاح. راجع ANTHROPIC_API_KEY في ملف .env.', 'Claude refused the key. Check ANTHROPIC_API_KEY in the .env file.'));
+		if (error instanceof Anthropic.RateLimitError) return new MarketingAiError('ai_busy', say('في طلبات كتير على المساعد دلوقتي. استنى دقيقة وجرّب تاني.', 'The assistant is busy right now. Wait a minute and try again.'), 429);
 		if (error instanceof Anthropic.APIError) {
 			this.logger.warn(`Claude request failed: ${error.status} ${error.message}`);
-			if (/credit balance/i.test(error.message)) return new MarketingAiError('ai_no_credit', 'رصيد Claude خلص. اشحن الرصيد من Claude Console وجرّب تاني.', 402);
-			return new MarketingAiError('ai_failed', 'المساعد ما ردش. جرّب تاني بعد شوية.', 502);
+			if (/credit balance/i.test(error.message)) return new MarketingAiError('ai_no_credit', say('رصيد Claude خلص. اشحن الرصيد من Claude Console وجرّب تاني.', 'The Claude credit ran out. Top it up in the Claude Console and try again.'), 402);
+			return new MarketingAiError('ai_failed', say('المساعد ما ردش. جرّب تاني بعد شوية.', 'The assistant did not answer. Try again shortly.'), 502);
 		}
 		this.logger.error(`Claude request failed: ${error?.message}`);
-		return new MarketingAiError('ai_failed', 'المساعد ما ردش. جرّب تاني بعد شوية.', 502);
+		return new MarketingAiError('ai_failed', say('المساعد ما ردش. جرّب تاني بعد شوية.', 'The assistant did not answer. Try again shortly.'), 502);
 	}
 
 	/** Only the JSON shape. Answers are validated below, so a bad one can be asked again. */
@@ -152,7 +153,7 @@ export class MarketingAiService {
 			this.logger.warn(`Claude answer for ${input.purpose} was rejected: ${problem}`);
 			correction = `\n\nYour previous answer was rejected because: ${problem}. Answer again and fix that.`;
 		}
-		throw new MarketingAiError('ai_bad_answer', 'رد المساعد طلع ناقص مرتين. جرّب تاني.', 502);
+		throw new MarketingAiError('ai_bad_answer', say('رد المساعد طلع ناقص مرتين. جرّب تاني.', 'The assistant\'s answer was incomplete twice. Try again.'), 502);
 	}
 
 	/** Web research. Returns notes plus only the links the search really returned. */

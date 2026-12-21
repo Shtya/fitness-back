@@ -2,6 +2,7 @@ import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/com
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { MARKETING_SCHEMA, MktTable, TABLES } from './marketing.schema';
+import { say } from './lang';
 
 export type Row = Record<string, any>;
 
@@ -89,7 +90,7 @@ export class MarketingStore implements OnModuleInit {
 
 	async get(table: MktTable, workspaceId: string, id: string): Promise<Row> {
 		const row = /^[0-9a-f-]{36}$/i.test(String(id)) ? await this.one(table, { id, workspace_id: workspaceId }) : null;
-		if (!row) throw new NotFoundException('العنصر ده مش موجود أو اتمسح.');
+		if (!row) throw new NotFoundException(say('العنصر ده مش موجود أو اتمسح.', 'This item does not exist or was deleted.'));
 		return row;
 	}
 

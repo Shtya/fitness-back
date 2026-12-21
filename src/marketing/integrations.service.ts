@@ -8,6 +8,7 @@ import { DemoAds } from './platforms/demo-ads';
 import { MetaAds } from './platforms/meta-ads';
 import { GoogleAdsReader, ReadOnlyAds, TikTokAdsReader } from './platforms/read-only-ads';
 import { AdsPlatform, PlatformError, TestStep } from './platforms/types';
+import { say } from './lang';
 
 /** Which fields each platform needs. Secret ones are encrypted and never leave the server again. */
 const FIELDS: Record<string, { secret: string[]; plain: string[]; required: string[] }> = {
@@ -57,12 +58,12 @@ export class IntegrationsService {
 			decipher.setAuthTag(raw.subarray(12, 28));
 			return JSON.parse(Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8'));
 		} catch {
-			return fail('secrets_unreadable', 'مفتاح التشفير على السيرفر اتغير، فمش قادرين نقرا بيانات الربط. ادخلها تاني من تبويب الربط.', 503);
+			return fail('secrets_unreadable', say('مفتاح التشفير على السيرفر اتغير، فمش قادرين نقرا بيانات الربط. ادخلها تاني من تبويب الربط.', 'The encryption key on the server changed, so the connection details cannot be read. Enter them again in the Connect tab.'), 503);
 		}
 	}
 
 	private provider(name: string) {
-		return FIELDS[name] ? name : fail('bad_provider', 'المنصة دي مش مدعومة.', 404);
+		return FIELDS[name] ? name : fail('bad_provider', say('المنصة دي مش مدعومة.', 'That platform is not supported.'), 404);
 	}
 
 	/** What the screen may see: which secrets exist, never their value. */
@@ -82,7 +83,7 @@ export class IntegrationsService {
 			writeEnabled: Boolean(row?.write_enabled),
 			lastTest: row?.last_test || null,
 			lastSyncAt: row?.last_sync_at || null,
-			lastError: unreadable ? 'مفتاح التشفير على السيرفر اتغير. ادخل البيانات تاني.' : row?.last_error || null,
+			lastError: unreadable ? say('مفتاح التشفير على السيرفر اتغير. ادخل البيانات تاني.', 'The encryption key on the server changed. Enter the details again.') : row?.last_error || null,
 		};
 	}
 
@@ -125,13 +126,13 @@ export class IntegrationsService {
 			if (value) secrets[key] = value.slice(0, 4000);
 		}
 		const missing = spec.required.filter(key => !(secrets[key] || config[key]));
-		if (missing.length) fail('fields_missing', `ناقص: ${missing.join('، ')}`);
-		if (config.version && !/^v\d+\.\d+$/.test(config.version)) fail('bad_version', 'رقم النسخة شكله v27.0');
+		if (missing.length) fail('fields_missing', say(`ناقص: ${missing.join('، ')}`, `Missing: ${missing.join(', ')}`));
+		if (config.version && !/^v\d+\.\d+$/.test(config.version)) fail('bad_version', say('رقم النسخة شكله v27.0', 'The version looks like v27.0'));
 		for (const key of ['accountId', 'pageId', 'pixelId', 'igUserId', 'whatsappDatasetId', 'customerId', 'loginCustomerId', 'advertiserId'])
-			if (config[key] && !/^(act_)?[\d-]+$/.test(config[key])) fail('bad_id', `الرقم ده لازم يبقى أرقام بس: ${key}`);
+			if (config[key] && !/^(act_)?[\d-]+$/.test(config[key])) fail('bad_id', say(`الرقم ده لازم يبقى أرقام بس: ${key}`, `This ID must be digits only: ${key}`));
 		const accountChanged = old && (old.config?.accountId || '') !== (config.accountId || '');
 		if (name === 'meta' && accountChanged && (await this.store.sql(`SELECT 1 FROM mkt_campaigns WHERE workspace_id = $1 AND provider = 'meta' AND status IN ('active', 'launching') LIMIT 1`, [c.workspace.id])).length)
-			fail('campaigns_running', 'في حملات شغالة على الحساب الحالي. وقّفها الأول، عشان زرار الإيقاف يفضل شغال عليها.');
+			fail('campaigns_running', say('في حملات شغالة على الحساب الحالي. وقّفها الأول، عشان زرار الإيقاف يفضل شغال عليها.', 'Campaigns are running on the current account. Pause them first, so the stop button keeps working on them.'));
 		await this.store.upsert(
 			'mkt_integrations',
 			// New details always start as read only and untested.
@@ -144,12 +145,12 @@ export class IntegrationsService {
 
 	async test(c: Ctx, name: string) {
 		const reader = await this.reader(c, name);
-		if (!reader) fail('not_connected', 'مفيش بيانات ربط محفوظة. ادخلها الأول.');
+		if (!reader) fail('not_connected', say('مفيش بيانات ربط محفوظة. ادخلها الأول.', 'No connection details are saved. Enter them first.'));
 		let steps: TestStep[];
 		try {
 			steps = await reader.test();
 		} catch (error: any) {
-			steps = [{ name: 'الاتصال بالمنصة', ok: false, detail: error?.message || 'المنصة ما ردتش', fix: 'جرّب تاني بعد شوية.' }];
+			steps = [{ name: say('الاتصال بالمنصة', 'Reaching the platform'), ok: false, detail: error?.message || say('المنصة ما ردتش', 'The platform did not answer'), fix: say('جرّب تاني بعد شوية.', 'Try again shortly.') }];
 		}
 		const ok = steps.length > 0 && steps.every(s => s.ok);
 		const row = await this.store.update('mkt_integrations', { workspace_id: c.workspace.id, provider: name }, { status: ok ? 'connected' : 'error', last_test: { at: new Date().toISOString(), steps }, last_error: ok ? null : steps.find(s => !s.ok)?.detail });
@@ -159,7 +160,7 @@ export class IntegrationsService {
 	/** Editing is a second permission with its own check and its own click. */
 	async setWrite(c: Ctx, enabled: boolean) {
 		const row = await this.row(c, 'meta');
-		if (!row || row.status !== 'connected') fail('not_connected', 'اختبر ربط ميتا للقراءة الأول.');
+		if (!row || row.status !== 'connected') fail('not_connected', say('اختبر ربط ميتا للقراءة الأول.', 'Test the Meta read connection first.'));
 		if (enabled) {
 			const step = await (await this.meta(c)).testWrite();
 			const steps = [...(row.last_test?.steps || []).filter((s: any) => s.name !== step.name), step];
@@ -175,7 +176,7 @@ export class IntegrationsService {
 		this.provider(name);
 		if (name === 'meta') {
 			const [running] = await this.store.sql(`SELECT 1 FROM mkt_campaigns WHERE workspace_id = $1 AND provider = 'meta' AND status IN ('active', 'launching') LIMIT 1`, [c.workspace.id]);
-			if (running) fail('campaigns_running', 'في حملات شغالة. وقّفها الأول، لأن بعد الفصل مش هنقدر نوقفها من هنا.');
+			if (running) fail('campaigns_running', say('في حملات شغالة. وقّفها الأول، لأن بعد الفصل مش هنقدر نوقفها من هنا.', 'Campaigns are running. Pause them first, because after disconnecting we cannot stop them from here.'));
 		}
 		const row = await this.store.update('mkt_integrations', { workspace_id: c.workspace.id, provider: name }, { status: 'disconnected', secrets: null, write_enabled: false, last_test: null, last_error: null });
 		await this.store.audit(c.workspace.id, c.userId, 'integration.disconnect', name);
@@ -185,7 +186,7 @@ export class IntegrationsService {
 	/* ---------- Platforms ---------- */
 	async meta(c: Ctx): Promise<MetaAds> {
 		const cred = await this.credentials(c, 'meta');
-		if (!cred) fail('not_connected', 'حساب ميتا مش متوصل. وصّله من تبويب الربط.', 409);
+		if (!cred) fail('not_connected', say('حساب ميتا مش متوصل. وصّله من تبويب الربط.', 'The Meta account is not connected. Connect it in the Connect tab.'), 409);
 		return new MetaAds(cred as any);
 	}
 

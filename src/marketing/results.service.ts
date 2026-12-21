@@ -10,6 +10,7 @@ import { LESSON_IDS } from './lessons';
 import { Ctx, fail, MarketingService } from './marketing.service';
 import { MarketingStore, Row } from './marketing.store';
 import { demoMetrics } from './platforms/demo-ads';
+import { say } from './lang';
 
 const DAYS = [7, 14, 30];
 
@@ -31,7 +32,7 @@ export class ResultsService {
 			return { synced: ['demo'], failed: [] as any[] };
 		}
 		const readers = await this.integrations.readers(c);
-		if (!readers.length) fail('not_connected', 'مفيش منصة متوصلة نجيب منها أرقام. وصّل ميتا من تبويب الربط.', 409);
+		if (!readers.length) fail('not_connected', say('مفيش منصة متوصلة نجيب منها أرقام. وصّل ميتا من تبويب الربط.', 'No connected platform to fetch numbers from. Connect Meta in the Connect tab.'), 409);
 		const from = addDays(c.today, -days);
 		const synced: string[] = [];
 		const failed: { provider: string; message: string }[] = [];
@@ -211,7 +212,7 @@ export class ResultsService {
 
 	async decide(c: Ctx, id: string, body: any) {
 		const rec = await this.store.get('mkt_recommendations', c.workspace.id, id);
-		if (rec.project_id !== c.project.id) fail('not_found', 'التوصية دي مش من المشروع المفتوح.', 404);
+		if (rec.project_id !== c.project.id) fail('not_found', say('التوصية دي مش من المشروع المفتوح.', 'This recommendation is not from the open project.'), 404);
 		const accept = body?.accept === true;
 		const advice: Advice & { campaignId?: string; campaign: string } = rec.payload;
 		let outcome: any = null;
@@ -230,7 +231,7 @@ export class ResultsService {
 			}
 		}
 		const row = await this.store.update('mkt_recommendations', { id, status: 'open' }, { status: accept ? 'accepted' : 'rejected', note: String(body?.note || '').slice(0, 1000) || null, decided_at: new Date() });
-		if (!row) fail('used', 'القرار ده اتسجل قبل كده.', 409);
+		if (!row) fail('used', say('القرار ده اتسجل قبل كده.', 'This decision was already recorded.'), 409);
 		await this.store.audit(c.workspace.id, c.userId, `recommendation.${accept ? 'accept' : 'reject'}`, advice.campaign, null, { code: advice.code, note: row.note });
 		return { recommendation: row, outcome };
 	}
@@ -240,8 +241,8 @@ export class ResultsService {
 		return this.store.find('mkt_research_items', { project_id: c.project.id, kind: ['worked', 'failed'] }, 'created_at DESC');
 	}
 	async addNote(c: Ctx, body: any) {
-		const kind = ['worked', 'failed'].includes(body?.kind) ? body.kind : fail('bad_kind', 'اختار: نجح ولا فشل.');
-		const title = String(body?.title || '').trim().slice(0, 500) || fail('title_required', 'اكتب اتعلمت إيه.');
+		const kind = ['worked', 'failed'].includes(body?.kind) ? body.kind : fail('bad_kind', say('اختار: نجح ولا فشل.', 'Choose: worked or failed.'));
+		const title = String(body?.title || '').trim().slice(0, 500) || fail('title_required', say('اكتب اتعلمت إيه.', 'Write what you learned.'));
 		return this.store.insert('mkt_research_items', { workspace_id: c.workspace.id, project_id: c.project.id, kind, title, body: '', source_type: 'manual' });
 	}
 
@@ -261,11 +262,11 @@ export class ResultsService {
 
 	async weeklyReport(c: Ctx) {
 		const r = await this.results(c, 7);
-		if (!r.hasData) fail('no_data', 'لسه مفيش بيانات كفاية لتقرير. التقرير محتاج أسبوع فيه إعلانات شغالة.');
-		return this.marketing.runJob(c, 'report', ['بنجمع الأرقام', 'بنكتب التقرير', 'بنحفظ'], async step => {
+		if (!r.hasData) fail('no_data', say('لسه مفيش بيانات كفاية لتقرير. التقرير محتاج أسبوع فيه إعلانات شغالة.', 'Not enough data for a report yet. The report needs a week with ads running.'));
+		return this.marketing.runJob(c, 'report', [say('بنجمع الأرقام', 'Collecting the numbers'), say('بنكتب التقرير', 'Writing the report'), say('بنحفظ', 'Saving')], async step => {
 			await step(1);
 			const report = c.project.is_demo
-				? { headline: 'تجريبي: الأسبوع ده الحملة الأولى شالت المبيعات.', what_happened: ['تجريبي: فكرة "الوقت" جابت أغلب الاشتراكات.', 'تجريبي: فكرة "الفلوس" ناس كتير شافتها وقليل ضغط.'], why: ['تجريبي: أول جملة في إعلان الفلوس طويلة.'], next_week: ['سيب الحملة الأولى زي ما هي.', 'غيّر أول جملة في الإعلان التاني بس.'], lesson: 'تجريبي: المشكلة اليومية شدت الناس أكتر من السعر.' }
+				? { headline: say('تجريبي: الأسبوع ده الحملة الأولى شالت المبيعات.', 'Practice: this week the first campaign carried the sales.'), what_happened: [say('تجريبي: فكرة "الوقت" جابت أغلب الاشتراكات.', 'Practice: the "time" idea brought most subscriptions.'), say('تجريبي: فكرة "الفلوس" ناس كتير شافتها وقليل ضغط.', 'Practice: many people saw the "money" idea, but few clicked.')], why: [say('تجريبي: أول جملة في إعلان الفلوس طويلة.', 'Practice: the first line of the money ad is long.')], next_week: [say('سيب الحملة الأولى زي ما هي.', 'Leave the first campaign as it is.'), say('غيّر أول جملة في الإعلان التاني بس.', 'Change only the first line of the second ad.')], lesson: say('تجريبي: المشكلة اليومية شدت الناس أكتر من السعر.', 'Practice: the daily problem drew people more than the price.') }
 				: await this.ai.json(c.workspace, { purpose: 'report', task: 'strategy', schema: reportSchema, prompt: `Write the weekly report for a beginner. Use only these facts, and copy numbers exactly. Where you guess a reason, say it is a guess. Two to four short points in each list.\n\n${await this.facts(c, 7)}`, maxTokens: 10000 });
 			await step(2);
 			return { report, from: r.from, to: r.to, totals: r.current.totals, rates: r.current.rates };
@@ -305,15 +306,15 @@ export class ResultsService {
 		type State = 'todo' | 'active' | 'approval' | 'done' | 'problem';
 		const step = (id: string, title: string, tab: string, status: State, action: string) => ({ id, title, tab, status, action });
 		const journey = [
-			step('idea', 'الفكرة', 'project', project.missing.length ? (project.brief.product ? 'active' : 'todo') : 'done', 'كمّل بيانات مشروعك'),
-			step('research', 'البحث', 'project', research.filter(r => ['competitor', 'pain', 'objection'].includes(r.kind)).length >= 3 ? 'done' : research.length ? 'active' : 'todo', 'اعرف منافسينك ومشاكل عملاءك'),
-			step('strategy', 'الاستراتيجية', 'plan', strategy ? 'done' : 'todo', 'اعمل خطة التسويق'),
-			step('content', 'المحتوى', 'content', approved.length ? 'done' : review.length ? 'approval' : content.length ? 'active' : 'todo', review.length ? 'راجع المحتوى ووافق عليه' : 'جهّز أول محتوى'),
-			step('measure', 'القياس', 'connect', week.trackingWorks === false ? 'problem' : measured ? 'done' : meta?.status === 'connected' ? 'active' : 'todo', week.trackingWorks === false ? 'القياس وقف. صلّحه' : 'جهّز القياس'),
-			step('launch', 'الإطلاق', 'campaigns', campaigns.some(x => x.last_error && x.status === 'launching') ? 'problem' : running.length ? 'done' : approvals.length || campaigns.some(x => x.status === 'paused') ? 'approval' : campaigns.length ? 'active' : 'todo', campaigns.some(x => x.status === 'paused') ? 'راجع الحملة المتوقفة' : 'جهّز أول حملة'),
-			step('optimize', 'التحسين', 'results', openRecs.length ? 'approval' : week.hasData ? 'done' : 'todo', openRecs.length ? 'قرر في التوصية الجديدة' : 'راجع النتايج'),
-			step('leads', 'متابعة العملاء', 'leads', late.length ? 'problem' : leads.length ? 'done' : 'todo', late.length ? 'في عملاء ميعاد متابعتهم جه' : 'سجّل أول عميل'),
-			step('learn', 'التعلم', 'learn', lessonsDone >= LESSON_IDS.length ? 'done' : lessonsDone ? 'active' : 'todo', 'خد درس في 3 دقايق'),
+			step('idea', say('الفكرة', 'Idea'), 'project', project.missing.length ? (project.brief.product ? 'active' : 'todo') : 'done', say('كمّل بيانات مشروعك', 'Complete your project details')),
+			step('research', say('البحث', 'Research'), 'project', research.filter(r => ['competitor', 'pain', 'objection'].includes(r.kind)).length >= 3 ? 'done' : research.length ? 'active' : 'todo', say('اعرف منافسينك ومشاكل عملاءك', 'Learn your competitors and customer problems')),
+			step('strategy', say('الاستراتيجية', 'Strategy'), 'plan', strategy ? 'done' : 'todo', say('اعمل خطة التسويق', 'Make the marketing plan')),
+			step('content', say('المحتوى', 'Content'), 'content', approved.length ? 'done' : review.length ? 'approval' : content.length ? 'active' : 'todo', review.length ? say('راجع المحتوى ووافق عليه', 'Review and approve the content') : say('جهّز أول محتوى', 'Prepare your first content')),
+			step('measure', say('القياس', 'Tracking'), 'connect', week.trackingWorks === false ? 'problem' : measured ? 'done' : meta?.status === 'connected' ? 'active' : 'todo', week.trackingWorks === false ? say('القياس وقف. صلّحه', 'Tracking stopped. Fix it') : say('جهّز القياس', 'Set up tracking')),
+			step('launch', say('الإطلاق', 'Launch'), 'campaigns', campaigns.some(x => x.last_error && x.status === 'launching') ? 'problem' : running.length ? 'done' : approvals.length || campaigns.some(x => x.status === 'paused') ? 'approval' : campaigns.length ? 'active' : 'todo', campaigns.some(x => x.status === 'paused') ? say('راجع الحملة المتوقفة', 'Review the paused campaign') : say('جهّز أول حملة', 'Prepare your first campaign')),
+			step('optimize', say('التحسين', 'Improve'), 'results', openRecs.length ? 'approval' : week.hasData ? 'done' : 'todo', openRecs.length ? say('قرر في التوصية الجديدة', 'Decide on the new recommendation') : say('راجع النتايج', 'Review the results')),
+			step('leads', say('متابعة العملاء', 'Lead follow-up'), 'leads', late.length ? 'problem' : leads.length ? 'done' : 'todo', late.length ? say('في عملاء ميعاد متابعتهم جه', 'Some leads are due for follow-up') : say('سجّل أول عميل', 'Record your first lead')),
+			step('learn', say('التعلم', 'Learning'), 'learn', lessonsDone >= LESSON_IDS.length ? 'done' : lessonsDone ? 'active' : 'todo', say('خد درس في 3 دقايق', 'Take a 3-minute lesson')),
 		];
 		const today = sumMetrics(week.hasData ? (await this.rows(c, c.today, c.today)).filter(r => r.currency === c.settings.currency) : []);
 		const monthTotals = sumMetrics(month.filter(r => r.currency === c.settings.currency));
@@ -321,13 +322,13 @@ export class ResultsService {
 		const urgent = journey.find(s => s.status === 'problem') || journey.slice(0, 6).find(s => s.status !== 'done') || journey.find(s => s.status === 'approval') || journey.find(s => s.status !== 'done');
 		const alerts: { level: 'danger' | 'warn'; text: string; tab: string }[] = [];
 		const cap = c.settings;
-		if (cap.dailyCapMinor && today.spendMinor > cap.dailyCapMinor) alerts.push({ level: 'danger', text: 'صرف النهارده عدى السقف اليومي.', tab: 'campaigns' });
-		if (cap.monthlyCapMinor && monthTotals.spendMinor > cap.monthlyCapMinor) alerts.push({ level: 'danger', text: 'صرف الشهر عدى السقف الشهري.', tab: 'campaigns' });
+		if (cap.dailyCapMinor && today.spendMinor > cap.dailyCapMinor) alerts.push({ level: 'danger', text: say('صرف النهارده عدى السقف اليومي.', 'Today\'s spend went over the daily cap.'), tab: 'campaigns' });
+		if (cap.monthlyCapMinor && monthTotals.spendMinor > cap.monthlyCapMinor) alerts.push({ level: 'danger', text: say('صرف الشهر عدى السقف الشهري.', 'This month\'s spend went over the monthly cap.'), tab: 'campaigns' });
 		for (const x of campaigns.filter(x => x.last_error)) alerts.push({ level: 'danger', text: `${x.name}: ${x.last_error}`, tab: 'campaigns' });
-		for (const e of week.errors) alerts.push({ level: 'warn', text: `آخر تحديث من ${e.provider} فشل: ${e.message}`, tab: 'connect' });
-		if (week.trackingWorks === false) alerts.push({ level: 'warn', text: 'ما وصلش أي حدث من موقعك من 3 أيام.', tab: 'connect' });
-		if (late.length) alerts.push({ level: 'warn', text: `${late.length} عميل ميعاد متابعتهم جه.`, tab: 'leads' });
-		if (!demo && running.length && !(cap.dailyCapMinor && cap.monthlyCapMinor)) alerts.push({ level: 'danger', text: 'في حملات شغالة من غير سقف صرف.', tab: 'connect' });
+		for (const e of week.errors) alerts.push({ level: 'warn', text: say(`آخر تحديث من ${e.provider} فشل: ${e.message}`, `The last refresh from ${e.provider} failed: ${e.message}`), tab: 'connect' });
+		if (week.trackingWorks === false) alerts.push({ level: 'warn', text: say('ما وصلش أي حدث من موقعك من 3 أيام.', 'No event has arrived from your website for 3 days.'), tab: 'connect' });
+		if (late.length) alerts.push({ level: 'warn', text: say(`${late.length} عميل ميعاد متابعتهم جه.`, `${late.length} lead(s) are due for follow-up.`), tab: 'leads' });
+		if (!demo && running.length && !(cap.dailyCapMinor && cap.monthlyCapMinor)) alerts.push({ level: 'danger', text: say('في حملات شغالة من غير سقف صرف.', 'Campaigns are running without a spending cap.'), tab: 'connect' });
 
 		return {
 			project,

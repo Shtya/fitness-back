@@ -1,5 +1,6 @@
 import { addDays, ActiveCampaign, todayIn } from '../logic/guard';
 import type { AdAccount, AdsPlatform, CampaignDraft, CreatedCampaign, MetricRow, PlatformStatus, TestStep } from './types';
+import { say } from '../lang';
 
 /** Same number for the same text, so demo results do not jump on refresh. */
 function seeded(text: string) {
@@ -9,10 +10,10 @@ function seeded(text: string) {
 }
 
 export const DEMO_CAMPAIGNS = [
-	{ id: 'demo_1', name: 'تجريبي: محادثات - فكرة الوقت', daily: 22_000, ctr: 0.021, perSale: 15_000 },
-	{ id: 'demo_2', name: 'تجريبي: محادثات - فكرة الفلوس', daily: 7_000, ctr: 0.008, perSale: 52_000 },
+	{ id: 'demo_1', name: 'تجريبي: محادثات - فكرة الوقت', nameEn: 'Practice: chats - the time idea', daily: 22_000, ctr: 0.021, perSale: 15_000 },
+	{ id: 'demo_2', name: 'تجريبي: محادثات - فكرة الفلوس', nameEn: 'Practice: chats - the money idea', daily: 7_000, ctr: 0.008, perSale: 52_000 },
 ];
-export const DEMO_ACCOUNT: AdAccount = { id: 'demo_account', name: 'حساب إعلانات تجريبي', currency: 'EGP', timezone: 'Africa/Cairo', spendCapSet: false };
+export const DEMO_ACCOUNT: AdAccount = { id: 'demo_account', get name() { return say('حساب إعلانات تجريبي', 'Practice ad account'); }, currency: 'EGP', timezone: 'Africa/Cairo', spendCapSet: false };
 
 export function demoMetrics(from: string, to: string, today = todayIn(DEMO_ACCOUNT.timezone)): MetricRow[] {
 	const rows: MetricRow[] = [];
@@ -37,7 +38,7 @@ export class DemoAds implements AdsPlatform {
 	constructor(private readonly local: () => Promise<{ platformId: string; name: string; status: string; dailyMinor: number; endsOn: string | null }[]>) {}
 
 	async test(): Promise<TestStep[]> {
-		return [{ name: 'الوضع التجريبي', ok: true, detail: 'مفيش حساب حقيقي متوصل. كل الأرقام للتدريب.' }];
+		return [{ name: say('الوضع التجريبي', 'Practice mode'), ok: true, detail: say('مفيش حساب حقيقي متوصل. كل الأرقام للتدريب.', 'No real account is connected. All numbers are for practice.') }];
 	}
 	async account() {
 		return DEMO_ACCOUNT;

@@ -74,6 +74,9 @@ export class MarketingController {
 	@Post('strategy/generate') async generateStrategy(@Req() req: any, @Body() body: any) {
 		return this.marketing.generateStrategy(await this.c(req), body?.part);
 	}
+	@Post('strategy/template') async templateStrategy(@Req() req: any) {
+		return this.marketing.templateStrategy(await this.c(req));
+	}
 	@Put('strategy') async editStrategy(@Req() req: any, @Body() body: any) {
 		return this.marketing.editStrategy(await this.c(req), body);
 	}

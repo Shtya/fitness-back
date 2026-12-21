@@ -8,6 +8,7 @@ import { withUtm } from './logic/tracking';
 import { Ctx, fail, read } from './marketing.service';
 import { MarketingStore, Row } from './marketing.store';
 import type { AdAccount, AdsPlatform } from './platforms/types';
+import { say } from './lang';
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().default(null);
 const draftSchema = z.object({
@@ -39,7 +40,7 @@ export class CampaignsService {
 
 	private async get(c: Ctx, id: string) {
 		const row = await this.store.get('mkt_campaigns', c.workspace.id, id);
-		if (row.project_id !== c.project.id) fail('not_found', 'الحملة دي مش من المشروع المفتوح.', 404);
+		if (row.project_id !== c.project.id) fail('not_found', say('الحملة دي مش من المشروع المفتوح.', 'This campaign is not from the open project.'), 404);
 		return row;
 	}
 
@@ -60,18 +61,18 @@ export class CampaignsService {
 	/* ---------- Drafts ---------- */
 	async save(c: Ctx, body: any, id?: string): Promise<Row> {
 		const d = read(draftSchema, body);
-		if (d.ageMin > d.ageMax) fail('bad_age', 'أقل سن لازم يبقى أصغر من أكبر سن.');
-		if (d.startsOn && d.startsOn < c.today) fail('bad_date', 'تاريخ البداية عدى.');
-		if (d.endsOn && d.endsOn < (d.startsOn || c.today)) fail('bad_date', 'تاريخ النهاية لازم ييجي بعد البداية.');
+		if (d.ageMin > d.ageMax) fail('bad_age', say('أقل سن لازم يبقى أصغر من أكبر سن.', 'The minimum age must be below the maximum age.'));
+		if (d.startsOn && d.startsOn < c.today) fail('bad_date', say('تاريخ البداية عدى.', 'The start date has passed.'));
+		if (d.endsOn && d.endsOn < (d.startsOn || c.today)) fail('bad_date', say('تاريخ النهاية لازم ييجي بعد البداية.', 'The end date must come after the start.'));
 		const link = d.link || c.project.brief?.saleLink || '';
-		if (d.objective !== 'messages' && !/^https:\/\//i.test(link)) fail('link_required', 'الهدف ده محتاج لينك صفحة بيبدأ بـ https://');
+		if (d.objective !== 'messages' && !/^https:\/\//i.test(link)) fail('link_required', say('الهدف ده محتاج لينك صفحة بيبدأ بـ https://', 'This goal needs a page link starting with https://'));
 		const old = id ? await this.get(c, id) : null;
-		if (old?.platform_id) fail('on_platform', 'الحملة اتعملت على المنصة خلاص. اعمل حملة جديدة لو عايز تغير تفاصيلها.');
+		if (old?.platform_id) fail('on_platform', say('الحملة اتعملت على المنصة خلاص. اعمل حملة جديدة لو عايز تغير تفاصيلها.', 'The campaign is already on the platform. Make a new campaign to change its details.'));
 
 		const items: Row[] = [];
 		for (const contentId of [...new Set<string>(d.contentIds)]) {
 			const item = await this.store.get('mkt_content_items', c.workspace.id, contentId);
-			if (item.project_id !== c.project.id || item.kind !== 'ad_copy') fail('bad_ad', 'اختار نصوص إعلانات من المشروع ده بس.');
+			if (item.project_id !== c.project.id || item.kind !== 'ad_copy') fail('bad_ad', say('اختار نصوص إعلانات من المشروع ده بس.', 'Choose ad texts from this project only.'));
 			items.push(item);
 		}
 		const { contentIds, dailyBudgetMinor, startsOn, endsOn, name, objective, ...config } = d;
@@ -80,7 +81,7 @@ export class CampaignsService {
 		const campaign = old
 			? await this.store.update('mkt_campaigns', { id: old.id, platform_id: null }, values)
 			: await this.store.insert('mkt_campaigns', { ...this.scope(c), provider: c.project.is_demo ? 'demo' : 'meta', ...values });
-		if (!campaign) fail('changed', 'الحملة اتغيرت من مكان تاني. حدّث الصفحة.', 409);
+		if (!campaign) fail('changed', say('الحملة اتغيرت من مكان تاني. حدّث الصفحة.', 'The campaign was changed elsewhere. Refresh the page.'), 409);
 		if (old) await this.store.sql(`DELETE FROM mkt_ad_sets WHERE campaign_id = $1`, [campaign.id]);
 		const set = await this.store.insert('mkt_ad_sets', { workspace_id: c.workspace.id, campaign_id: campaign.id, name });
 		for (const item of items) await this.store.insert('mkt_ads', { workspace_id: c.workspace.id, ad_set_id: set.id, content_item_id: item.id, name: item.title.slice(0, 200), config: this.snapshot(campaign, item) });
@@ -95,7 +96,7 @@ export class CampaignsService {
 
 	async remove(c: Ctx, id: string) {
 		const row = await this.get(c, id);
-		if (row.platform_id) fail('on_platform', 'الحملة موجودة على المنصة. امسحها من مدير الإعلانات عشان أرقامها ما تضيعش من هنا.');
+		if (row.platform_id) fail('on_platform', say('الحملة موجودة على المنصة. امسحها من مدير الإعلانات عشان أرقامها ما تضيعش من هنا.', 'The campaign exists on the platform. Delete it in Ads Manager so its numbers are not lost here.'));
 		await this.store.remove('mkt_campaigns', c.workspace.id, id);
 		await this.store.audit(c.workspace.id, c.userId, 'campaign.delete_draft', row.name);
 	}
@@ -109,33 +110,33 @@ export class CampaignsService {
 		const chat = campaign.objective === 'messages';
 		const demo = c.project.is_demo;
 
-		if (demo) add('tracking', true, false, 'القياس شغال', 'تجريبي: مفيش قياس حقيقي.');
+		if (demo) add('tracking', true, false, say('القياس شغال', 'Tracking works'), say('تجريبي: مفيش قياس حقيقي.', 'Practice: no real tracking.'));
 		else if (chat) {
 			const [wa] = await this.integrations.whatsapp(c);
 			const ok = wa?.connection_status === 'connected';
-			add('tracking', ok, false, 'القياس شغال', ok ? 'واتساب الرسمي متوصل، فهنعرف كل عميل جه من أنهي إعلان.' : 'واتساب الرسمي مش متوصل. الإعلان هيشتغل، بس هتسجل العملاء بإيدك.');
+			add('tracking', ok, false, say('القياس شغال', 'Tracking works'), ok ? say('واتساب الرسمي متوصل، فهنعرف كل عميل جه من أنهي إعلان.', 'Official WhatsApp is connected, so we know which ad each lead came from.') : say('واتساب الرسمي مش متوصل. الإعلان هيشتغل، بس هتسجل العملاء بإيدك.', 'Official WhatsApp is not connected. The ad works, but you record leads by hand.'));
 		} else {
 			const [seen] = await this.store.sql(`SELECT 1 FROM mkt_tracking_events WHERE project_id = $1 AND created_at > now() - interval '7 days' LIMIT 1`, [c.project.id]);
 			const pixel = (await this.integrations.row(c, 'meta'))?.config?.pixelId;
 			// Sales and leads campaigns are steered by these events, so without them the money is spent blind.
-			add('tracking', Boolean(seen && pixel), campaign.objective !== 'traffic', 'القياس شغال', seen && pixel ? 'وصلت أحداث من موقعك في آخر 7 أيام.' : 'ما وصلش أي حدث من موقعك. ركّب كود القياس وجرّبه من تبويب الربط.');
+			add('tracking', Boolean(seen && pixel), campaign.objective !== 'traffic', say('القياس شغال', 'Tracking works'), seen && pixel ? say('وصلت أحداث من موقعك في آخر 7 أيام.', 'Events arrived from your website in the last 7 days.') : say('ما وصلش أي حدث من موقعك. ركّب كود القياس وجرّبه من تبويب الربط.', 'No event arrived from your website. Install the tracking code and test it from the Connect tab.'));
 		}
 
 		if (!chat) {
 			let ok = demo;
-			let detail = 'تجريبي: ما فتحناش اللينك.';
+			let detail = say('تجريبي: ما فتحناش اللينك.', 'Practice: we did not open the link.');
 			if (!demo)
 				try {
 					const page = await safeFetch(campaign.config.link, { maxBytes: 3_000_000, timeoutMs: 12_000 });
 					ok = page.status >= 200 && page.status < 400;
-					detail = ok ? 'الصفحة بتفتح.' : `الصفحة ردت بخطأ (${page.status}). افتحها بنفسك وصلّحها.`;
+					detail = ok ? say('الصفحة بتفتح.', 'The page opens.') : say(`الصفحة ردت بخطأ (${page.status}). افتحها بنفسك وصلّحها.`, `The page answered with an error (${page.status}). Open it yourself and fix it.`);
 				} catch (error: any) {
-					detail = `الصفحة ما فتحتش: ${error?.message || 'مفيش رد'}`;
+					detail = say(`الصفحة ما فتحتش: ${error?.message || 'مفيش رد'}`, `The page did not open: ${error?.message || 'no response'}`);
 				}
-			add('link', ok, true, 'الرابط بيفتح', detail);
+			add('link', ok, true, say('الرابط بيفتح', 'The link opens'), detail);
 		}
 		const caps = Boolean(c.settings.dailyCapMinor && c.settings.monthlyCapMinor);
-		add('caps', caps, true, 'حد الصرف متحدد', caps ? 'يومي وشهري.' : 'حدد السقف اليومي والشهري من الإعدادات.');
+		add('caps', caps, true, say('حد الصرف متحدد', 'Spending cap is set'), caps ? say('يومي وشهري.', 'Daily and monthly.') : say('حدد السقف اليومي والشهري من الإعدادات.', 'Set the daily and monthly caps in settings.'));
 
 		const bad: string[] = [];
 		for (const ad of ads) {
@@ -143,21 +144,21 @@ export class CampaignsService {
 			const approved = item && ['approved', 'scheduled', 'published'].includes(item.status) && item.body === ad.config.text && (item.meta?.headline || '') === ad.config.headline && (item.meta?.image_url || null) === ad.config.imageUrl;
 			if (!approved || checkContent({ kind: 'ad_copy', title: ad.name, body: ad.config.text, meta: ad.config }).some(x => x.level === 'block')) bad.push(ad.name);
 		}
-		add('ads', ads.length > 0 && !bad.length, true, 'الإعلانات متراجعة', !ads.length ? 'مفيش إعلانات في الحملة.' : bad.length ? `محتاجة موافقتك في المحتوى، أو اتغيرت بعد ما اخترتها: ${bad.join('، ')}` : 'كل النصوص موافق عليها.');
+		add('ads', ads.length > 0 && !bad.length, true, say('الإعلانات متراجعة', 'Ads are reviewed'), !ads.length ? say('مفيش إعلانات في الحملة.', 'The campaign has no ads.') : bad.length ? say(`محتاجة موافقتك في المحتوى، أو اتغيرت بعد ما اخترتها: ${bad.join('، ')}`, `These need your approval in Content, or changed after you chose them: ${bad.join(', ')}`) : say('كل النصوص موافق عليها.', 'All texts are approved.'));
 		if (!demo) {
 			const noImage = ads.filter(a => !a.config.imageUrl).length;
-			add('images', !noImage, true, 'كل إعلان ليه صورة', noImage ? `${noImage} إعلان من غير صورة. ضيف لينك الصورة من تبويب المحتوى.` : 'الصور موجودة.');
+			add('images', !noImage, true, say('كل إعلان ليه صورة', 'Every ad has a picture'), noImage ? say(`${noImage} إعلان من غير صورة. ضيف لينك الصورة من تبويب المحتوى.`, `${noImage} ad(s) have no picture. Add the picture link in the Content tab.`) : say('الصور موجودة.', 'Pictures are there.'));
 			const page = Boolean((await this.integrations.row(c, 'meta'))?.config?.pageId);
-			add('page', page, true, 'صفحة فيسبوك متحددة', page ? 'الإعلان هينزل باسمها.' : 'اكتب رقم الصفحة في ربط ميتا.');
+			add('page', page, true, say('صفحة فيسبوك متحددة', 'Facebook page is set'), page ? say('الإعلان هينزل باسمها.', 'The ad runs under its name.') : say('اكتب رقم الصفحة في ربط ميتا.', 'Enter the page ID in the Meta connection.'));
 		}
 		const reply = Boolean(campaign.config.replyReady);
-		add('reply', reply, false, 'طريقة الرد جاهزة', reply ? 'أكدت إن في حد هيرد.' : 'حدد مين هيرد وفي أنهي ساعات. العميل اللي ما يتردش عليه بيضيع.');
+		add('reply', reply, false, say('طريقة الرد جاهزة', 'Reply plan is ready'), reply ? say('أكدت إن في حد هيرد.', 'You confirmed someone will reply.') : say('حدد مين هيرد وفي أنهي ساعات. العميل اللي ما يتردش عليه بيضيع.', 'Decide who replies and when. A lead nobody answers is lost.'));
 		return out;
 	}
 
 	private async assertChecks(c: Ctx, id: string) {
 		const failed = (await this.checks(c, id)).filter(x => x.blocking && !x.ok);
-		if (failed.length) fail('checks_failed', `لسه في حاجات لازم تخلص: ${failed.map(f => `${f.title} (${f.detail})`).join(' ')}`, 422);
+		if (failed.length) fail('checks_failed', say(`لسه في حاجات لازم تخلص: ${failed.map(f => `${f.title} (${f.detail})`).join(' ')}`, `Some things still need finishing: ${failed.map(f => `${f.title} (${f.detail})`).join(' ')}`), 422);
 	}
 
 	private async spendCheck(c: Ctx, platform: AdsPlatform, account: AdAccount, next: { id: string; name: string; dailyMinor: number; endsOn?: string | null; startsOn?: string | null }) {
@@ -166,13 +167,13 @@ export class CampaignsService {
 	}
 
 	private async assertWrite(c: Ctx) {
-		if (!(await this.integrations.canWrite(c))) fail('write_off', 'الربط للقراءة بس. فعّل صلاحية التعديل من تبويب الربط الأول.', 409);
+		if (!(await this.integrations.canWrite(c))) fail('write_off', say('الربط للقراءة بس. فعّل صلاحية التعديل من تبويب الربط الأول.', 'The connection is read-only. Turn on edit permission in the Connect tab first.'), 409);
 	}
 
 	/** Creates the campaign PAUSED. It spends nothing until a separate approval. */
 	async createPaused(c: Ctx, id: string): Promise<Row> {
 		const campaign = await this.get(c, id);
-		if (campaign.platform_id && campaign.status !== 'creating') fail('on_platform', 'الحملة اتعملت على المنصة قبل كده.');
+		if (campaign.platform_id && campaign.status !== 'creating') fail('on_platform', say('الحملة اتعملت على المنصة قبل كده.', 'The campaign was already created on the platform.'));
 		await this.assertWrite(c);
 		await this.assertChecks(c, id);
 		return platformCall(async () => {
@@ -181,7 +182,7 @@ export class CampaignsService {
 			const money = await this.spendCheck(c, platform, account, { id: campaign.platform_id || `new:${id}`, name: campaign.name, dailyMinor: campaign.daily_budget_minor, startsOn: campaign.starts_on, endsOn: campaign.ends_on });
 			if (!money.ok) fail('spend_blocked', money.problems.map(p => p.message).join(' '), 422);
 			const locked = await this.store.sql(`UPDATE mkt_campaigns SET status = 'creating', updated_at = now() WHERE id = $1 AND (status = 'draft' OR (status = 'creating' AND updated_at < now() - interval '3 minutes')) RETURNING id`, [id]);
-			if (!locked.length) fail('busy', 'الحملة بتتعمل دلوقتي. استنى شوية وحدّث.', 409);
+			if (!locked.length) fail('busy', say('الحملة بتتعمل دلوقتي. استنى شوية وحدّث.', 'The campaign is being created now. Wait a little and refresh.'), 409);
 			const ads = await this.ads(id);
 			const meta = c.project.is_demo ? null : await this.integrations.row(c, 'meta');
 			try {
@@ -207,7 +208,7 @@ export class CampaignsService {
 				const state = await platform.status(made.campaignId);
 				if (state.status !== 'PAUSED') {
 					await platform.setStatus([made.campaignId], 'PAUSED');
-					fail('not_paused', 'الحملة اتعملت بس ما كانتش متوقفة، فبعتنا أمر إيقاف فوراً. راجعها في مدير الإعلانات.', 502);
+					fail('not_paused', say('الحملة اتعملت بس ما كانتش متوقفة، فبعتنا أمر إيقاف فوراً. راجعها في مدير الإعلانات.', 'The campaign was created but was not paused, so we sent a pause right away. Check it in Ads Manager.'), 502);
 				}
 				const row = await this.store.update('mkt_campaigns', { id }, { status: 'paused', last_error: null });
 				await this.store.audit(c.workspace.id, c.userId, 'campaign.create_paused', campaign.name, null, { account: account.id, platformId: made.campaignId, dailyMinor: campaign.daily_budget_minor });
@@ -250,8 +251,8 @@ export class CampaignsService {
 	/** Prepares the approval screen. Nothing on the platform changes here. */
 	async propose(c: Ctx, id: string, action: 'launch' | 'budget', body: any = {}) {
 		const campaign = await this.get(c, id);
-		if (!campaign.platform_id) fail('not_created', 'اعمل الحملة متوقفة الأول.');
-		if (action === 'launch' && RUNNING.includes(campaign.status)) fail('already_running', 'الحملة شغالة بالفعل.');
+		if (!campaign.platform_id) fail('not_created', say('اعمل الحملة متوقفة الأول.', 'Create the campaign paused first.'));
+		if (action === 'launch' && RUNNING.includes(campaign.status)) fail('already_running', say('الحملة شغالة بالفعل.', 'The campaign is already running.'));
 		await this.assertWrite(c);
 		if (action === 'launch') await this.assertChecks(c, id);
 		return platformCall(async () => {
@@ -275,14 +276,14 @@ export class CampaignsService {
 	async reject(c: Ctx, id: string) {
 		const approval = await this.store.get('mkt_approvals', c.workspace.id, id);
 		const row = await this.store.update('mkt_approvals', { id, status: 'pending' }, { status: 'rejected', decided_by: c.userId, decided_at: new Date() });
-		if (!row) fail('used', 'الطلب ده اتقفل قبل كده.');
+		if (!row) fail('used', say('الطلب ده اتقفل قبل كده.', 'This request was already closed.'));
 		await this.store.audit(c.workspace.id, c.userId, `approval.reject.${approval.action}`, approval.payload.name);
 		return row;
 	}
 
 	async approve(c: Ctx, id: string) {
 		const approval = await this.store.get('mkt_approvals', c.workspace.id, id);
-		if (approval.project_id !== c.project.id) fail('other_project', 'الموافقة دي لمشروع تاني. افتح المشروع ده الأول.', 409);
+		if (approval.project_id !== c.project.id) fail('other_project', say('الموافقة دي لمشروع تاني. افتح المشروع ده الأول.', 'This approval is for another project. Open that project first.'), 409);
 		const campaign = await this.get(c, approval.target_id);
 		await this.assertWrite(c);
 		return platformCall(async () => {
@@ -293,10 +294,10 @@ export class CampaignsService {
 			try {
 				taken = await this.store.sql(`UPDATE mkt_approvals SET status = 'executing', decided_by = $2, decided_at = now(), updated_at = now() WHERE id = $1 AND status = 'pending' AND expires_at > now() RETURNING *`, [id, c.userId]);
 			} catch (error: any) {
-				if ((error?.code || error?.driverError?.code) === '23505') fail('busy', 'في عملية تانية بتتنفذ. استنى ثواني وجرّب تاني.', 409);
+				if ((error?.code || error?.driverError?.code) === '23505') fail('busy', say('في عملية تانية بتتنفذ. استنى ثواني وجرّب تاني.', 'Another action is running. Wait a few seconds and try again.'), 409);
 				throw error;
 			}
-			if (!taken.length) fail('approval_invalid', approvalProblem(approval, approval.payload) || 'الموافقة دي اتستخدمت. اطلب واحدة جديدة.', 409);
+			if (!taken.length) fail('approval_invalid', approvalProblem(approval, approval.payload) || say('الموافقة دي اتستخدمت. اطلب واحدة جديدة.', 'This approval was used. Ask for a new one.'), 409);
 
 			const finish = (status: string, result: any) => this.store.update('mkt_approvals', { id }, { status, result });
 			try {
@@ -305,7 +306,7 @@ export class CampaignsService {
 				const problem = approvalProblem({ ...approval, status: 'pending' }, payload);
 				if (problem) fail('approval_invalid', problem, 409);
 				const live = await platform.status(campaign.platform_id);
-				if (live.dailyMinor !== campaign.daily_budget_minor) fail('budget_changed', 'ميزانية الحملة على المنصة مختلفة عن اللي هنا. حد عدّلها من مدير الإعلانات. حدّث الأرقام وراجع تاني.', 409);
+				if (live.dailyMinor !== campaign.daily_budget_minor) fail('budget_changed', say('ميزانية الحملة على المنصة مختلفة عن اللي هنا. حد عدّلها من مدير الإعلانات. حدّث الأرقام وراجع تاني.', 'The campaign budget on the platform differs from the one here. Someone changed it in Ads Manager. Refresh the numbers and review again.'), 409);
 				const lowering = approval.action === 'budget' && payload.dailyMinor < campaign.daily_budget_minor;
 				const money = await this.spendCheck(c, platform, account, { id: campaign.platform_id, name: campaign.name, dailyMinor: payload.dailyMinor, startsOn: campaign.starts_on, endsOn: campaign.ends_on });
 				if (!money.ok && !lowering) fail('spend_blocked', money.problems.map(p => p.message).join(' '), 422);
@@ -330,11 +331,11 @@ export class CampaignsService {
 			if (campaign.provider !== 'demo' || below.length) await platform.setStatus(below, 'ACTIVE');
 			await platform.setStatus([campaign.platform_id], 'ACTIVE');
 			const state = await platform.status(campaign.platform_id);
-			if (state.status !== 'ACTIVE') fail('not_active', 'المنصة ما شغلتش الحملة. راجعها في مدير الإعلانات.', 502);
+			if (state.status !== 'ACTIVE') fail('not_active', say('المنصة ما شغلتش الحملة. راجعها في مدير الإعلانات.', 'The platform did not start the campaign. Check it in Ads Manager.'), 502);
 		} catch (error: any) {
 			// If we cannot tell what happened, the safe answer is "paused".
 			const stopped = await platform.setStatus([campaign.platform_id], 'PAUSED').then(() => true, () => false);
-			await this.store.update('mkt_campaigns', { id: campaign.id }, { status: stopped ? 'paused' : 'launching', last_error: stopped ? 'التشغيل فشل، فالحملة رجعت متوقفة.' : 'التشغيل فشل ومقدرناش نتأكد إنها متوقفة. راجعها في مدير الإعلانات حالاً.' });
+			await this.store.update('mkt_campaigns', { id: campaign.id }, { status: stopped ? 'paused' : 'launching', last_error: stopped ? say('التشغيل فشل، فالحملة رجعت متوقفة.', 'Starting failed, so the campaign is back to paused.') : say('التشغيل فشل ومقدرناش نتأكد إنها متوقفة. راجعها في مدير الإعلانات حالاً.', 'Starting failed and we could not confirm it is paused. Check it in Ads Manager now.') });
 			throw error;
 		}
 		await this.store.sql(`UPDATE mkt_ads SET status = 'active' WHERE ad_set_id IN (SELECT id FROM mkt_ad_sets WHERE campaign_id = $1)`, [campaign.id]);
@@ -345,7 +346,7 @@ export class CampaignsService {
 		await platform.setDailyBudget(campaign.platform_id, minor);
 		if (campaign.provider !== 'demo') {
 			const state = await platform.status(campaign.platform_id);
-			if (state.dailyMinor !== minor) fail('budget_not_changed', 'المنصة ما أكدتش الميزانية الجديدة. راجعها في مدير الإعلانات.', 502);
+			if (state.dailyMinor !== minor) fail('budget_not_changed', say('المنصة ما أكدتش الميزانية الجديدة. راجعها في مدير الإعلانات.', 'The platform did not confirm the new budget. Check it in Ads Manager.'), 502);
 		}
 		return this.store.update('mkt_campaigns', { id: campaign.id }, { daily_budget_minor: minor, last_edit_at: new Date() });
 	}
@@ -353,7 +354,7 @@ export class CampaignsService {
 	/* ---------- Stopping never needs an approval ---------- */
 	async pause(c: Ctx, id: string, actor = c.userId) {
 		const campaign = await this.get(c, id);
-		if (!campaign.platform_id) fail('not_created', 'الحملة لسه مسودة ومش بتصرف.');
+		if (!campaign.platform_id) fail('not_created', say('الحملة لسه مسودة ومش بتصرف.', 'The campaign is still a draft and is not spending.'));
 		return platformCall(async () => {
 			const platform = await this.integrations.ads(c);
 			await platform.setStatus([campaign.platform_id], 'PAUSED');

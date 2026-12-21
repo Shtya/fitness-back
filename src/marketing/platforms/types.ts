@@ -1,4 +1,5 @@
 import type { ActiveCampaign } from '../logic/guard';
+import { say } from '../lang';
 
 export type AdAccount = { id: string; name: string; currency: string; timezone: string; spendCapSet?: boolean | null };
 
@@ -69,7 +70,7 @@ export async function callJson(fetcher: Fetcher, url: string, init: any = {}): P
 		const response = await fetcher(url, { ...init, signal: controller.signal });
 		return { ok: response.ok, status: response.status, body: await response.json().catch(() => ({})) };
 	} catch {
-		throw new PlatformError('network', 'المنصة ما ردتش. جرّب تاني بعد شوية.');
+		throw new PlatformError('network', say('المنصة ما ردتش. جرّب تاني بعد شوية.', 'The platform did not respond. Try again shortly.'));
 	} finally {
 		clearTimeout(timer);
 	}

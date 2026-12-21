@@ -1,4 +1,5 @@
 import { callJson, Fetcher, MetricRow, PlatformError, TestStep, toMinor } from './types';
+import { say } from '../lang';
 
 /** Google Ads and TikTok are read-only here: these classes have no method that can change an account. */
 export interface ReadOnlyAds {
@@ -21,7 +22,7 @@ export class GoogleAdsReader implements ReadOnlyAds {
 			headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
 			body: new URLSearchParams({ client_id: this.cred.clientId, client_secret: this.cred.clientSecret, refresh_token: this.cred.refreshToken, grant_type: 'refresh_token' }).toString(),
 		});
-		if (!ok || !body.access_token) throw new PlatformError('token', 'جوجل رفضت بيانات الدخول. اعمل Refresh token جديد.', body?.error_description || body?.error || '');
+		if (!ok || !body.access_token) throw new PlatformError('token', say('جوجل رفضت بيانات الدخول. اعمل Refresh token جديد.', 'Google refused the sign-in details. Make a new refresh token.'), body?.error_description || body?.error || '');
 		return body.access_token as string;
 	}
 
@@ -33,8 +34,8 @@ export class GoogleAdsReader implements ReadOnlyAds {
 		});
 		if (!ok) {
 			const error = (Array.isArray(body) ? body[0] : body)?.error;
-			if (status === 429) throw new PlatformError('busy', 'وصلت لحد الطلبات اليومي في جوجل. جرّب بكرة.', error?.message);
-			throw new PlatformError(status === 401 ? 'token' : status === 403 ? 'permission' : 'request', status === 403 ? 'الحساب ده مش مسموح للمشروع يقراه. راجع مستوى الوصول في Google Cloud.' : 'جوجل رفضت الطلب.', error?.message || `HTTP ${status}`);
+			if (status === 429) throw new PlatformError('busy', say('وصلت لحد الطلبات اليومي في جوجل. جرّب بكرة.', 'You reached Google\'s daily request limit. Try tomorrow.'), error?.message);
+			throw new PlatformError(status === 401 ? 'token' : status === 403 ? 'permission' : 'request', status === 403 ? say('الحساب ده مش مسموح للمشروع يقراه. راجع مستوى الوصول في Google Cloud.', 'The project is not allowed to read this account. Check the access level in Google Cloud.') : say('جوجل رفضت الطلب.', 'Google refused the request.'), error?.message || `HTTP ${status}`);
 		}
 		return (Array.isArray(body) ? body : [body]).flatMap((chunk: any) => chunk.results || []);
 	}
@@ -44,11 +45,11 @@ export class GoogleAdsReader implements ReadOnlyAds {
 		let token = '';
 		try {
 			token = await this.token();
-			steps.push({ name: 'بيانات الدخول', ok: true, detail: 'جوجل قبلتها' });
+			steps.push({ name: say('بيانات الدخول', 'Sign-in details'), ok: true, detail: say('جوجل قبلتها', 'Google accepted them') });
 			const [row] = await this.query('SELECT customer.descriptive_name, customer.currency_code, customer.time_zone FROM customer LIMIT 1', token);
-			steps.push({ name: 'قراءة الحساب', ok: true, detail: `${row?.customer?.descriptiveName || digits(this.cred.customerId)}، العملة ${row?.customer?.currencyCode || 'مش معروفة'}` });
+			steps.push({ name: say('قراءة الحساب', 'Reading the account'), ok: true, detail: say(`${row?.customer?.descriptiveName || digits(this.cred.customerId)}، العملة ${row?.customer?.currencyCode || 'مش معروفة'}`, `${row?.customer?.descriptiveName || digits(this.cred.customerId)}, currency ${row?.customer?.currencyCode || 'unknown'}`) });
 		} catch (error: any) {
-			steps.push({ name: token ? 'قراءة الحساب' : 'بيانات الدخول', ok: false, detail: [error?.message, error?.detail].filter(Boolean).join(' '), fix: token ? 'راجع رقم العميل ومستوى الوصول.' : 'راجع Client ID وClient secret وRefresh token.' });
+			steps.push({ name: token ? say('قراءة الحساب', 'Reading the account') : say('بيانات الدخول', 'Sign-in details'), ok: false, detail: [error?.message, error?.detail].filter(Boolean).join(' '), fix: token ? say('راجع رقم العميل ومستوى الوصول.', 'Check the customer ID and access level.') : say('راجع Client ID وClient secret وRefresh token.', 'Check the client ID, client secret and refresh token.') });
 		}
 		return steps;
 	}
@@ -86,23 +87,23 @@ export class TikTokAdsReader implements ReadOnlyAds {
 		if (!ok || Number(body?.code) !== 0) {
 			const code = Number(body?.code);
 			const kind = [40100, 40102, 40104, 40105].includes(code) || status === 401 ? 'token' : code === 40001 ? 'permission' : 'request';
-			throw new PlatformError(kind, kind === 'token' ? 'تيك توك رفض المفتاح. اعمل مفتاح جديد.' : 'تيك توك رفض الطلب.', body?.message || `HTTP ${status}`);
+			throw new PlatformError(kind, kind === 'token' ? say('تيك توك رفض المفتاح. اعمل مفتاح جديد.', 'TikTok refused the token. Make a new one.') : say('تيك توك رفض الطلب.', 'TikTok refused the request.'), body?.message || `HTTP ${status}`);
 		}
 		return body.data || {};
 	}
 
 	private async info() {
 		const data = await this.get('advertiser/info/', { advertiser_ids: [this.cred.advertiserId], fields: ['name', 'currency', 'timezone'] });
-		if (!data.list?.[0]) throw new PlatformError('permission', 'حساب الإعلانات ده مش مفتوح للمفتاح.');
+		if (!data.list?.[0]) throw new PlatformError('permission', say('حساب الإعلانات ده مش مفتوح للمفتاح.', 'This ad account is not open to the token.'));
 		return data.list[0];
 	}
 
 	async test(): Promise<TestStep[]> {
 		try {
 			const a = await this.info();
-			return [{ name: 'قراءة الحساب', ok: true, detail: `${a.name}، العملة ${a.currency}` }];
+			return [{ name: say('قراءة الحساب', 'Reading the account'), ok: true, detail: say(`${a.name}، العملة ${a.currency}`, `${a.name}, currency ${a.currency}`) }];
 		} catch (error: any) {
-			return [{ name: 'قراءة الحساب', ok: false, detail: [error?.message, error?.detail].filter(Boolean).join(' '), fix: 'راجع المفتاح ورقم المعلن.' }];
+			return [{ name: say('قراءة الحساب', 'Reading the account'), ok: false, detail: [error?.message, error?.detail].filter(Boolean).join(' '), fix: say('راجع المفتاح ورقم المعلن.', 'Check the token and the advertiser ID.') }];
 		}
 	}
 
