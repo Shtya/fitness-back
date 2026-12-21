@@ -18,7 +18,7 @@ import { randomUUID } from 'crypto';
 import { isUUID } from 'class-validator';
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { In, Repository, SelectQueryBuilder } from 'typeorm';
+import { In, MoreThan, Repository, SelectQueryBuilder } from 'typeorm';
 import { NotificationAudience, NotificationType, User } from '../../../entities/global.entity';
 import { NotificationService } from '../../notification/notification.service';
 import {
@@ -3524,6 +3524,40 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			});
 		}
 		if (existing) {
+			// Saved as "not supported" by an older server (e.g. a business template before templates
+			// were read): a copy we can read now replaces the error card with the real message.
+			if (
+				String(existing.type || '').toLowerCase() === 'unsupported' &&
+				String(normalized.type || '').toLowerCase() !== 'unsupported' &&
+				hasChatVisibleContent(normalized)
+			) {
+				const repairedRaw = persistableMessageRaw(normalized, (existing as any).raw);
+				await this.messageRepo.update(existing.id, {
+					type: normalized.type || 'text',
+					text: normalized.text || null,
+					...(repairedRaw ? { raw: repairedRaw } : {}),
+				} as any);
+				existing.type = normalized.type || 'text';
+				existing.text = normalized.text || null;
+				if (repairedRaw) (existing as any).raw = repairedRaw;
+				if (normalized.attachments?.length && !existing.attachments?.length) {
+					existing.attachments = await this.attachmentRepo.save(
+						normalized.attachments.map((item) =>
+							this.attachmentRepo.create({
+								messageId: existing.id,
+								type: item.type,
+								mimeType: item.mimeType || null,
+								fileName: item.fileName || null,
+								fileSizeBytes: item.fileSizeBytes ? String(item.fileSizeBytes) : null,
+								providerMediaId: item.providerMediaId || normalized.providerMessageId,
+								storagePath: null,
+								downloadStatus: 'pending',
+							}),
+						),
+					);
+				}
+				this.logger.log(`[WA] Unsupported message repaired id=${existing.providerMessageId} type=${existing.type}`);
+			}
 			// Upgrade stripped/partial Baileys media envelope when a richer live copy arrives.
 			const nextRaw = persistableMessageRaw(normalized, (existing as any).raw);
 			const existingScore = baileysRawMediaScore((existing as any).raw);
@@ -7043,6 +7077,48 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			throw new BadRequestException('Message actions are not supported');
 		}
 		return { conversation, message, provider };
+	}
+
+	/**
+	 * "Try again" on a message saved as not supported: ask the phone for it once more (the page of
+	 * history just before the next message), so a server that can read it now stores it properly.
+	 */
+	async refetchUnsupportedMessage(user: User, conversationId: string, messageId: string) {
+		const { conversation, message, provider } = await this.resolveMessageAction(user, conversationId, messageId, false);
+		if (String(message.type || '').toLowerCase() !== 'unsupported') return { repaired: true, type: message.type, text: message.text };
+		if (!message.providerTimestamp) return { repaired: false, reason: 'no_time' };
+		const next = await this.messageRepo.findOne({
+			where: { conversationId, providerTimestamp: MoreThan(message.providerTimestamp) } as any,
+			order: { providerTimestamp: 'ASC' } as any,
+		});
+		// With no later message, page back from a moment after it.
+		const anchor = this.historyAnchorFromStoredMessage(next, conversation.providerChatId) || {
+			id: `3EB0${Date.now().toString(16).toUpperCase()}`,
+			fromMe: false,
+			timestamp: Math.floor(new Date(message.providerTimestamp).getTime() / 1000) + 1,
+			remoteJid: String((message.raw as any)?.key?.remoteJid || '') || undefined,
+			participant: null,
+		};
+		const found = await provider
+			.getMessages(conversation.providerChatId, {
+				limit: 10,
+				loadEarlier: true,
+				anchor,
+				aliases: [...this.conversationMessageAliases(conversation)],
+			})
+			.catch(() => [] as any[]);
+		const copy = found.find((item: any) => item?.providerMessageId === message.providerMessageId);
+		if (copy) {
+			await this.persistMessage(conversation.accountId, { ...copy, chatId: conversation.providerChatId }, null, false, { emitEvents: false });
+		}
+		const after = await this.messageRepo.findOne({ where: { id: message.id }, relations: ['attachments'] });
+		const repaired = String(after?.type || '').toLowerCase() !== 'unsupported';
+		return {
+			repaired,
+			reason: repaired ? null : copy ? 'still_unsupported' : 'phone_did_not_send',
+			type: after?.type,
+			text: after?.text,
+		};
 	}
 
 	async forwardMessage(

@@ -460,6 +460,16 @@ export class WhatsAppConversationsController {
 		);
 	}
 
+	/** Ask the phone again for a message saved as "not supported", and store it if it reads now. */
+	@Post('conversations/:conversationId/messages/:messageId/refetch')
+	refetchMessage(
+		@Req() req: any,
+		@Param('conversationId') conversationId: string,
+		@Param('messageId') messageId: string,
+	) {
+		return this.sync.refetchUnsupportedMessage(req.user, conversationId, messageId);
+	}
+
 	@Post('conversations/:conversationId/messages/:messageId/forward')
 	forwardMessage(
 		@Req() req: any,
