@@ -1054,7 +1054,8 @@ const CONTROL_ONLY_KEYS = new Set([
 	'pollUpdateMessage',
 	'keepInChatMessage',
 	'pinInChatMessage',
-	'placeholderMessage',
+	// only announces how many pictures/videos follow; each one arrives as its own message
+	'albumMessage',
 	'associatedChildMessage',
 ]);
 

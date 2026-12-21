@@ -15,7 +15,7 @@ import { ResultsService } from './results.service';
 /** Every request works on the caller's own workspace and its open project. Bodies are checked in the services. */
 @Controller('marketing')
 @UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.SUPER_ADMIN)
+@Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
 export class MarketingController {
 	constructor(
 		private readonly marketing: MarketingService,
