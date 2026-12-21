@@ -42,6 +42,7 @@ export const DEFAULT_LOCKED_PAGE_IDS = [
 	'metaWhatsApp',
 	'facebookEngagement',
 	'money',
+	'marketing',
 ] as const;
 
 export function isManagedPageRole(role: unknown): role is ManagedPageRole {
