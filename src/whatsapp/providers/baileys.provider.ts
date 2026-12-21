@@ -5922,3 +5922,47 @@ export class BaileysProvider implements WhatsAppProvider {
 		return { keyJid, deliveryJid: pn || '' };
 	}
 }
+
+/** Bytes saved through JSON ({ type: 'Buffer', data }) back to Buffers, everywhere in the object. */
+function reviveJsonBytes(value: any): any {
+	if (Array.isArray(value)) return value.map(reviveJsonBytes);
+	if (!value || typeof value !== 'object') return value;
+	if (value.type === 'Buffer' && Array.isArray(value.data)) return Buffer.from(value.data);
+	const out: Record<string, any> = {};
+	for (const [key, item] of Object.entries(value)) out[key] = reviveJsonBytes(item);
+	return out;
+}
+
+/** The full content of a message we could not read, kept so a newer server can read it later. */
+export function unreadableContentForStorage(normalized: { type?: string; raw?: any; timestamp?: Date } | null): Record<string, any> | null {
+	if (String(normalized?.type || '') !== 'unsupported' || !normalized?.raw?.message || !normalized.raw.key) return null;
+	try {
+		const content = JSON.parse(JSON.stringify(normalized.raw.message));
+		if (JSON.stringify(content).length > 256 * 1024) return null;
+		const at = normalized.timestamp instanceof Date ? normalized.timestamp.getTime() : 0;
+		return {
+			key: JSON.parse(JSON.stringify(normalized.raw.key)),
+			messageTimestamp: at > 0 ? Math.floor(at / 1000) : undefined,
+			unsupportedContent: content,
+		};
+	} catch {
+		return null;
+	}
+}
+
+let rereader: BaileysProvider | null = null;
+/** Read a stored "not supported" message again with this server's code; null if it still cannot. */
+export function rereadUnsupportedRaw(stored: any): NormalizedWhatsAppMessage | null {
+	if (!stored?.key || !stored?.unsupportedContent) return null;
+	rereader ||= new BaileysProvider('stored-message-reread');
+	try {
+		const out = (rereader as any).normalizeWaMessage({
+			key: stored.key,
+			message: reviveJsonBytes(stored.unsupportedContent),
+			messageTimestamp: stored.messageTimestamp,
+		}) as NormalizedWhatsAppMessage | null;
+		return out && out.type !== 'unsupported' ? out : null;
+	} catch {
+		return null;
+	}
+}

@@ -52,6 +52,7 @@ import {
 import { REPAIR_INBOX_ORDER_SQL, shouldAdvanceLastMessageAt } from '../utils/whatsapp-inbox-order';
 import { matchConversationSearch, onlyConversationsWithMessages, escapeLike } from '../utils/whatsapp-inbox-visibility';
 import { sanitizeBaileysWaMessage } from '../utils/baileys-media-raw';
+import { rereadUnsupportedRaw, unreadableContentForStorage } from '../providers/baileys.provider';
 import {
 	buildWhatsAppGroupReceiptView,
 	whatsAppReceiptBaseKey,
@@ -460,7 +461,10 @@ function persistableMessageRaw(normalized: NormalizedWhatsAppMessage, currentRaw
 	const enriched = enrichContactMessageNormalized(normalized);
 	const location = enriched.location || extractWhatsAppLocation(enriched);
 	const base = safeProviderMetadata(enriched.raw) || currentRaw || null;
-	return mergeContactIntoPersistableRaw(mergeLocationIntoRaw(base, location), enriched);
+	const merged = mergeContactIntoPersistableRaw(mergeLocationIntoRaw(base, location), enriched);
+	// A message we cannot read keeps its whole content, so a newer server reads it on the next open.
+	const unreadable = unreadableContentForStorage(enriched);
+	return unreadable ? { ...(merged || {}), ...unreadable } : merged;
 }
 
 function defaultPhoneCountryCode(): string {
@@ -3528,36 +3532,17 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			// were read): a copy we can read now replaces the error card with the real message.
 			if (
 				String(existing.type || '').toLowerCase() === 'unsupported' &&
-				String(normalized.type || '').toLowerCase() !== 'unsupported' &&
-				hasChatVisibleContent(normalized)
+				String(normalized.type || '').toLowerCase() === 'unsupported' &&
+				!(existing as any).raw?.unsupportedContent
 			) {
-				const repairedRaw = persistableMessageRaw(normalized, (existing as any).raw);
-				await this.messageRepo.update(existing.id, {
-					type: normalized.type || 'text',
-					text: normalized.text || null,
-					...(repairedRaw ? { raw: repairedRaw } : {}),
-				} as any);
-				existing.type = normalized.type || 'text';
-				existing.text = normalized.text || null;
-				if (repairedRaw) (existing as any).raw = repairedRaw;
-				if (normalized.attachments?.length && !existing.attachments?.length) {
-					existing.attachments = await this.attachmentRepo.save(
-						normalized.attachments.map((item) =>
-							this.attachmentRepo.create({
-								messageId: existing.id,
-								type: item.type,
-								mimeType: item.mimeType || null,
-								fileName: item.fileName || null,
-								fileSizeBytes: item.fileSizeBytes ? String(item.fileSizeBytes) : null,
-								providerMediaId: item.providerMediaId || normalized.providerMessageId,
-								storagePath: null,
-								downloadStatus: 'pending',
-							}),
-						),
-					);
+				// saved before the content was kept: keep it now
+				const keep = unreadableContentForStorage(normalized);
+				if (keep) {
+					(existing as any).raw = { ...((existing as any).raw || {}), ...keep };
+					await this.messageRepo.update(existing.id, { raw: (existing as any).raw } as any);
 				}
-				this.logger.log(`[WA] Unsupported message repaired id=${existing.providerMessageId} type=${existing.type}`);
 			}
+			await this.repairUnsupportedRow(existing, normalized);
 			// Upgrade stripped/partial Baileys media envelope when a richer live copy arrives.
 			const nextRaw = persistableMessageRaw(normalized, (existing as any).raw);
 			const existingScore = baileysRawMediaScore((existing as any).raw);
@@ -5898,6 +5883,12 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				.orderBy('message.providerTimestamp', 'DESC')
 				.addOrderBy('message.id', 'DESC')
 				.getMany();
+			// Messages saved as "not supported" whose content we kept: read them again with this code.
+			for (const message of rows) {
+				if (String(message.type || '').toLowerCase() !== 'unsupported') continue;
+				const reread = rereadUnsupportedRaw(message.raw);
+				if (reread) await this.repairUnsupportedRow(message, reread).catch(() => undefined);
+			}
 			for (const message of rows) {
 				const duration = readVoiceDurationFromRaw(message.raw);
 				if (!(Number.isFinite(duration) && duration > 0)) continue;
@@ -7077,6 +7068,44 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			throw new BadRequestException('Message actions are not supported');
 		}
 		return { conversation, message, provider };
+	}
+
+	/** Replace a row saved as "not supported" with a copy we can read now. True when it changed. */
+	private async repairUnsupportedRow(existing: WhatsAppMessage, normalized: NormalizedWhatsAppMessage) {
+		if (
+			String(existing.type || '').toLowerCase() !== 'unsupported' ||
+			String(normalized.type || '').toLowerCase() === 'unsupported' ||
+			!hasChatVisibleContent(normalized)
+		) {
+			return false;
+		}
+		const repairedRaw = persistableMessageRaw(normalized, (existing as any).raw);
+		await this.messageRepo.update(existing.id, {
+			type: normalized.type || 'text',
+			text: normalized.text || null,
+			...(repairedRaw ? { raw: repairedRaw } : {}),
+		} as any);
+		existing.type = normalized.type || 'text';
+		existing.text = normalized.text || null;
+		if (repairedRaw) (existing as any).raw = repairedRaw;
+		if (normalized.attachments?.length && !existing.attachments?.length) {
+			existing.attachments = await this.attachmentRepo.save(
+				normalized.attachments.map((item) =>
+					this.attachmentRepo.create({
+						messageId: existing.id,
+						type: item.type,
+						mimeType: item.mimeType || null,
+						fileName: item.fileName || null,
+						fileSizeBytes: item.fileSizeBytes ? String(item.fileSizeBytes) : null,
+						providerMediaId: item.providerMediaId || normalized.providerMessageId,
+						storagePath: null,
+						downloadStatus: 'pending',
+					}),
+				),
+			);
+		}
+		this.logger.log(`[WA] Unsupported message repaired id=${existing.providerMessageId} type=${existing.type}`);
+		return true;
 	}
 
 	/**
