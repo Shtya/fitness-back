@@ -25,6 +25,7 @@ describe('which files can be sent from the composer', () => {
 			'application/vnd.ms-powerpoint',
 		);
 		expect(resolveOutgoingUploadMime('text/csv', 'list.csv')).toBe('text/csv');
+		expect(resolveOutgoingUploadMime('text/markdown', 'notes.md')).toBe('text/markdown');
 	});
 
 	it('accepts audio under the other names systems give it (Windows .m4a is audio/x-m4a)', () => {
@@ -37,11 +38,11 @@ describe('which files can be sent from the composer', () => {
 		expect(resolveOutgoingUploadMime('application/octet-stream', 'a.mp3')).toBe('audio/mpeg');
 	});
 
-	it('refuses files a browser would run as a page from our domain', () => {
-		expect(resolveOutgoingUploadMime('text/html', 'page.html')).toBeNull();
-		expect(resolveOutgoingUploadMime('image/svg+xml', 'logo.svg')).toBeNull();
-		expect(resolveOutgoingUploadMime('application/xhtml+xml', 'x.xhtml')).toBeNull();
-		expect(resolveOutgoingUploadMime('application/octet-stream', 'evil.html')).toBeNull();
-		expect(resolveOutgoingUploadMime('', 'script.js')).toBeNull();
+	it('sends web files as documents, kept under a type no browser runs from our domain', () => {
+		expect(resolveOutgoingUploadMime('text/html', 'page.html')).toBe('application/octet-stream');
+		expect(resolveOutgoingUploadMime('image/svg+xml', 'logo.svg')).toBe('application/octet-stream');
+		expect(resolveOutgoingUploadMime('application/xhtml+xml', 'x.xhtml')).toBe('application/octet-stream');
+		expect(resolveOutgoingUploadMime('application/octet-stream', 'evil.html')).toBe('application/octet-stream');
+		expect(resolveOutgoingUploadMime('', 'script.js')).toBe('application/octet-stream');
 	});
 });

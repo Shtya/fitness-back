@@ -5,6 +5,7 @@ import { StreamableFile } from '@nestjs/common';
 import { parseByteRange } from './whatsapp-byte-range';
 import { quietStreamableFile } from './whatsapp-stream-errors';
 import { contentDispositionHeader } from './whatsapp-display-file-name';
+import { isBrowserActiveType } from './whatsapp-active-types';
 
 const INLINE_TYPES = new Set([
 	'image/jpeg',
@@ -30,10 +31,11 @@ export async function streamResolvedAttachment(
 		.toLowerCase()
 		.split(';')[0];
 	const inline =
-		INLINE_TYPES.has(mimeType) ||
-		mimeType.startsWith('image/') ||
-		mimeType.startsWith('audio/') ||
-		mimeType.startsWith('video/');
+		!isBrowserActiveType(mimeType) &&
+		(INLINE_TYPES.has(mimeType) ||
+			mimeType.startsWith('image/') ||
+			mimeType.startsWith('audio/') ||
+			mimeType.startsWith('video/'));
 	res.setHeader('X-Content-Type-Options', 'nosniff');
 	res.setHeader('Content-Type', inline ? mimeType : 'application/octet-stream');
 	res.setHeader('Cache-Control', options.cacheControl || 'private, max-age=604800, immutable');

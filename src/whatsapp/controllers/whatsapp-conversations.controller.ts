@@ -58,6 +58,7 @@ import {
 } from '../utils/whatsapp-voice-ogg';
 import { signMediaToken, signedMediaPath } from '../utils/whatsapp-media-signed-url';
 import { sanitizeDisplayFileName } from '../utils/whatsapp-display-file-name';
+import { isBrowserActiveType } from '../utils/whatsapp-active-types';
 
 const mediaRoot = () =>
 	path.resolve(
@@ -94,23 +95,6 @@ const allowedMediaTypes = new Set([
 	'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 	'application/vnd.ms-excel',
 	'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-]);
-
-/**
- * Types a browser would run as a page or script if the file were opened from our domain. Files
- * are sent back with their stored type, so these stay out even as documents.
- */
-const BROWSER_ACTIVE_TYPES = new Set([
-	'text/html',
-	'application/xhtml+xml',
-	'image/svg+xml',
-	'text/xml',
-	'application/xml',
-	'text/javascript',
-	'application/javascript',
-	'application/x-javascript',
-	'application/ecmascript',
-	'text/ecmascript',
 ]);
 
 /** One name per format: Windows/Chrome report zip as x-zip-compressed, others as x-zip. */
@@ -163,8 +147,9 @@ const DOCUMENT_EXTENSION_TYPES: Record<string, string> = {
 
 /**
  * The type an outgoing upload is stored and sent with, or null to refuse it. WhatsApp sends any
- * file as a document (zip, rar, apk, txt…), so beyond the image/video/audio list every
- * application/* type and plain text/csv is accepted, except types a browser would run.
+ * file as a document (zip, rar, apk, txt, html…), so beyond the image/video/audio list every
+ * application/* and text/* type is accepted. Types a browser would run (html, svg, js…) are kept
+ * as application/octet-stream, so they are only ever downloaded from our domain, never opened.
  */
 export function resolveOutgoingUploadMime(rawMime: string, originalName: string): string | null {
 	let mime = String(rawMime || '')
@@ -176,15 +161,16 @@ export function resolveOutgoingUploadMime(rawMime: string, originalName: string)
 		mime = inferOutgoingMediaMime(originalName) || DOCUMENT_EXTENSION_TYPES[extension] || 'application/octet-stream';
 	}
 	const base = mime.split(';')[0];
-	if (BROWSER_ACTIVE_TYPES.has(base)) return null;
-	if (/^(html?|xhtml|svgz?|xml|js|mjs)$/.test(extension)) return null;
+	if (isBrowserActiveType(base) || /^(html?|xhtml|svgz?|xml|js|mjs)$/.test(extension)) {
+		return 'application/octet-stream';
+	}
 	if (
 		allowedMediaTypes.has(mime) ||
 		[...allowedMediaTypes].some(type => mime === type.replace(/\s+/g, '') || mime.startsWith(`${type};`))
 	) {
 		return mime;
 	}
-	if (base.startsWith('application/') || base === 'text/plain' || base === 'text/csv') return base;
+	if (base.startsWith('application/') || base.startsWith('text/')) return base;
 	return null;
 }
 

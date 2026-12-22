@@ -28,6 +28,7 @@ import {
 } from '../dto/whatsapp.dto';
 import { WhatsAppMediaLibraryService } from '../services/whatsapp-media-library.service';
 import { assertSendRateLimit } from '../utils/whatsapp-send-rate-limit';
+import { isBrowserActiveType } from '../utils/whatsapp-active-types';
 
 /** Saved media library — per-user, not scoped to a conversation or an account. */
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -108,7 +109,11 @@ export class WhatsAppMediaLibraryController {
 	async itemContent(@Req() req: any, @Res() res: Response, @Param('itemId') itemId: string) {
 		const { item, absolutePath } = await this.library.resolveItemFile(req.user, itemId);
 		const stat = await fs.stat(absolutePath);
-		res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
+		res.setHeader('X-Content-Type-Options', 'nosniff');
+		res.setHeader(
+			'Content-Type',
+			!item.mimeType || isBrowserActiveType(item.mimeType) ? 'application/octet-stream' : item.mimeType,
+		);
 		res.setHeader('Content-Length', String(stat.size));
 		res.setHeader('Accept-Ranges', 'bytes');
 		// Private: the response is per-user and the URL carries no signature.

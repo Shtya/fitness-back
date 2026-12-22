@@ -220,6 +220,8 @@ function guessMimeFromPath(filePath: string, fallbackType?: string | null): stri
 	if (lower.endsWith('.mp4')) return 'video/mp4';
 	if (lower.endsWith('.mov')) return 'video/quicktime';
 	if (lower.endsWith('.pdf')) return 'application/pdf';
+	// The real type, so the receiver's phone opens it in the browser. We only serve it as a download.
+	if (/\.html?$/.test(lower)) return 'text/html';
 	const kind = String(fallbackType || '').toLowerCase();
 	if (kind === 'image') return 'image/jpeg';
 	if (kind === 'sticker') return 'image/webp';
