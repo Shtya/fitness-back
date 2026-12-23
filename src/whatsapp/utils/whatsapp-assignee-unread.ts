@@ -40,10 +40,36 @@ export async function setAssigneeUnread(
 		`INSERT INTO ${ASSIGNEE_UNREAD_TABLE} (conversation_id, user_id, unread_count, updated_at)
 		 VALUES ($1, $2, $3, now())
 		 ON CONFLICT (conversation_id, user_id)
-		 DO UPDATE SET unread_count = EXCLUDED.unread_count, updated_at = now()`,
+		 DO UPDATE SET unread_count = EXCLUDED.unread_count, updated_at = now(),
+			alerted_at = CASE WHEN EXCLUDED.unread_count = 0 THEN NULL ELSE ${ASSIGNEE_UNREAD_TABLE}.alerted_at END`,
 		[conversationId, userId, value],
 	);
 	return value;
+}
+
+/**
+ * Take the one group alert this unread gets. True only for the first caller while the chat is
+ * still unread; false once alerted, or when the assignee has read it (reading resets it).
+ */
+export async function claimAssigneeAlert(run: Run, conversationId: string, userId: string) {
+	const result = await run(
+		`UPDATE ${ASSIGNEE_UNREAD_TABLE} SET alerted_at = now()
+		 WHERE conversation_id = $1 AND user_id = $2 AND unread_count > 0 AND alerted_at IS NULL
+		 RETURNING conversation_id`,
+		[conversationId, userId],
+	);
+	// TypeORM answers an UPDATE with [rows, affected].
+	const rows = Array.isArray(result?.[0]) ? result[0] : result;
+	return Boolean(rows?.length);
+}
+
+/** Someone replied, or the alert could not be sent: the next message may alert again. */
+export async function releaseAssigneeAlert(run: Run, conversationId: string) {
+	await run(
+		`UPDATE ${ASSIGNEE_UNREAD_TABLE} SET alerted_at = NULL
+		 WHERE conversation_id = $1 AND alerted_at IS NOT NULL`,
+		[conversationId],
+	);
 }
 
 export async function getAssigneeUnread(run: Run, conversationId: string, userId: string) {

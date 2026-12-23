@@ -1426,6 +1426,56 @@ export class WhatsAppAutoForwardRule extends CoreEntity {
 	lastError: string | null;
 }
 
+/**
+ * "Someone wrote to a chat assigned to this person": a short message goes to `targetConversation`
+ * (a WhatsApp group) so they know to come and answer.
+ */
+@Entity('whatsapp_assignment_alert_rules')
+@Unique('uq_whatsapp_assignment_alert_rule_user', ['accountId', 'userId'])
+export class WhatsAppAssignmentAlertRule extends CoreEntity {
+	@Column({ name: 'account_id', type: 'uuid' })
+	accountId: string;
+
+	@ManyToOne(() => WhatsAppAccount, { onDelete: 'CASCADE' })
+	@JoinColumn({ name: 'account_id' })
+	account: WhatsAppAccount;
+
+	/** The staff member whose assigned chats are watched. */
+	@Column({ name: 'user_id', type: 'uuid' })
+	userId: string;
+
+	@ManyToOne(() => User, { onDelete: 'CASCADE' })
+	@JoinColumn({ name: 'user_id' })
+	user: User;
+
+	@Column({ name: 'target_conversation_id', type: 'uuid' })
+	targetConversationId: string;
+
+	@ManyToOne(() => WhatsAppConversation, { onDelete: 'CASCADE' })
+	@JoinColumn({ name: 'target_conversation_id' })
+	targetConversation: WhatsAppConversation;
+
+	/** The alert is sent with this person's access to the account. */
+	@Column({ name: 'created_by_user_id', type: 'uuid' })
+	createdByUserId: string;
+
+	@ManyToOne(() => User, { onDelete: 'CASCADE' })
+	@JoinColumn({ name: 'created_by_user_id' })
+	createdByUser: User;
+
+	@Column({ name: 'is_active', type: 'boolean', default: true })
+	isActive: boolean;
+
+	@Column({ name: 'sent_count', type: 'int', default: 0 })
+	sentCount: number;
+
+	@Column({ name: 'last_sent_at', type: 'timestamptz', nullable: true })
+	lastSentAt: Date | null;
+
+	@Column({ name: 'last_error', type: 'text', nullable: true })
+	lastError: string | null;
+}
+
 @Entity('whatsapp_boards')
 @Index('idx_whatsapp_boards_account', ['accountId'])
 export class WhatsAppBoard extends CoreEntity {

@@ -246,6 +246,8 @@ const OPTIONAL_TABLES = [
 		updated_at timestamptz NOT NULL DEFAULT now(),
 		PRIMARY KEY (conversation_id, user_id)
 	)`,
+	// When the assignee's group was told about this unread (see whatsapp-assignment-alerts.service.ts).
+	`ALTER TABLE whatsapp_assignee_unread ADD COLUMN IF NOT EXISTS alerted_at timestamptz`,
 	`CREATE INDEX IF NOT EXISTS idx_whatsapp_assignee_unread_user
 		ON whatsapp_assignee_unread(user_id) WHERE unread_count > 0`,
 	// Chats assigned before this table existed start with their current unread (once: a row,

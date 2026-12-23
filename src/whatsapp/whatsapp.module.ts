@@ -23,6 +23,7 @@ import { WhatsAppStoryController } from './controllers/whatsapp-story.controller
 import { WhatsAppStickersController } from './controllers/whatsapp-stickers.controller';
 import { WhatsAppMessageSchedulesController } from './controllers/whatsapp-message-schedules.controller';
 import { WhatsAppBoardsController } from './controllers/whatsapp-boards.controller';
+import { WhatsAppAssignmentAlertsController } from './controllers/whatsapp-assignment-alerts.controller';
 import { WhatsAppAutoForwardController } from './controllers/whatsapp-auto-forward.controller';
 import { WhatsAppContactsController } from './controllers/whatsapp-contacts.controller';
 import { WhatsAppPageLockController } from './controllers/whatsapp-page-lock.controller';
@@ -74,6 +75,7 @@ import {
 	WhatsAppBoardColumn,
 	WhatsAppBoardCard,
 	WhatsAppBoardCardLink,
+	WhatsAppAssignmentAlertRule,
 	WhatsAppAutoForwardRule,
 } from './entities/whatsapp.entity';
 import { WhatsAppAccessService } from './services/whatsapp-access.service';
@@ -100,6 +102,7 @@ import { WhatsAppMessageGroupsService } from './services/whatsapp-message-groups
 import { WhatsAppBoardsService } from './services/whatsapp-boards.service';
 import { WhatsAppMessageSchedulesService } from './services/whatsapp-message-schedules.service';
 import { WhatsAppMessageSchedulesScheduler } from './whatsapp-message-schedules.scheduler';
+import { WhatsAppAssignmentAlertsService } from './services/whatsapp-assignment-alerts.service';
 import { WhatsAppAutoForwardService } from './services/whatsapp-auto-forward.service';
 import { WhatsAppContactsService } from './services/whatsapp-contacts.service';
 import { AiContentStudioModule } from '../ai-content-studio/ai-content-studio.module';
@@ -142,6 +145,7 @@ export const WHATSAPP_ENTITIES = [
 	WhatsAppBoardColumn,
 	WhatsAppBoardCard,
 	WhatsAppBoardCardLink,
+	WhatsAppAssignmentAlertRule,
 	WhatsAppAutoForwardRule,
 ];
 
@@ -176,6 +180,7 @@ export const WHATSAPP_ENTITIES = [
 		WhatsAppStickersController,
 		WhatsAppMessageSchedulesController,
 		WhatsAppBoardsController,
+		WhatsAppAssignmentAlertsController,
 		WhatsAppAutoForwardController,
 		WhatsAppContactsController,
 		WhatsAppPageLockController,
@@ -208,6 +213,7 @@ export const WHATSAPP_ENTITIES = [
 		WhatsAppMessageSchedulesService,
 		WhatsAppBoardsService,
 		WhatsAppMessageSchedulesScheduler,
+		WhatsAppAssignmentAlertsService,
 		WhatsAppAutoForwardService,
 		WhatsAppContactsService,
 		WhatsAppPageLockService,
