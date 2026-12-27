@@ -2327,14 +2327,17 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			const slice = providerIds.slice(index, index + 200);
 			const rows = await this.messageRepo.find({
 				where: { accountId, providerMessageId: In(slice) },
-				select: ['id', 'conversationId', 'providerMessageId', 'deletedMode'],
+				select: ['id', 'conversationId', 'providerMessageId', 'deletedMode', 'type'],
 			});
 			for (const row of rows) {
 				existingIds.add(row.providerMessageId);
 				const item = incomingById.get(row.providerMessageId);
 				if (item?.deletedMode) await this.markDeletedFromHistory(accountId, row, item);
-				if (row.deletedMode === 'everyone' && (item?.text || item?.attachments?.length)) {
-					// Its content came after the deletion did.
+				if (
+					item &&
+					(row.type === 'unsupported' || (row.deletedMode === 'everyone' && (item.text || item.attachments?.length)))
+				) {
+					// Its content came after the deletion did, or an older server could not read it.
 					await this.persistMessage(accountId, item, null, false, { emitEvents: false }).catch(() => null);
 				}
 			}
@@ -3857,7 +3860,15 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 					await this.messageRepo.update(existing.id, { raw: (existing as any).raw } as any);
 				}
 			}
-			await this.repairUnsupportedRow(existing, normalized);
+			if (await this.repairUnsupportedRow(existing, normalized)) {
+				await this.emitScopedConversationEvent(
+					existing.conversationId,
+					'message_updated',
+					{ messageId: existing.id, changes: { type: existing.type, text: existing.text, attachments: existing.attachments } },
+					accountId,
+				);
+				this.queuePendingAttachmentDownloads([existing], accountId);
+			}
 			// Upgrade stripped/partial Baileys media envelope when a richer live copy arrives.
 			const nextRaw = persistableMessageRaw(normalized, (existing as any).raw);
 			const existingScore = baileysRawMediaScore((existing as any).raw);
@@ -6250,6 +6261,11 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		};
 
 		const local = await loadLocal(before);
+		if (!before && !starredOnly && !pinnedOnly && !search && accountAccess.canUse) {
+			void this.askPhoneForUnreadable(conversation, local).catch((error) =>
+				this.logger.warn(`[WA] asking the phone for unreadable messages failed: ${error?.message || error}`),
+			);
+		}
 		if (
 			allowLivePull &&
 			local.length &&
@@ -7441,6 +7457,69 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		const stored = rereadUnsupportedRaw(message.raw);
 		if (stored && (await this.repairUnsupportedRow(message, stored))) return this.repairedMessage(message.id, conversation.accountId);
 		if (!message.providerTimestamp) return { repaired: false, reason: 'no_time' };
+		const answered = await this.askPhoneAgain(conversation, provider, message);
+		const result = await this.repairedMessage(message.id, conversation.accountId);
+		return { ...result, reason: result.repaired ? null : answered ? 'still_unsupported' : 'phone_did_not_send' };
+	}
+
+	/** When each chat was last asked about, so opening it again does not wake the phone every time. */
+	private unreadableAskedAt = new Map<string, number>();
+
+	/**
+	 * Business messages (buttons, lists, templates) saved by an older server hold only the name of
+	 * their kind. Opening the chat asks the phone for them, once a day per chat: a page of history
+	 * brings the older ones, and the last message of the chat is asked for by itself.
+	 */
+	private async askPhoneForUnreadable(conversation: WhatsAppConversation, rows: WhatsAppMessage[]) {
+		const unreadable = rows.filter(
+			(row) =>
+				row.type === 'unsupported' &&
+				!(row.raw as any)?.unsupportedContent &&
+				/(template|buttons|list|interactive)Message/.test(String(row.text || '')),
+		);
+		if (!unreadable.length) return;
+		const provider = this.providers.getProvider(conversation.accountId);
+		if (provider?.getState() !== 'connected') return;
+		if (Date.now() - (this.unreadableAskedAt.get(conversation.id) || 0) < 24 * 60 * 60_000) return;
+		this.unreadableAskedAt.set(conversation.id, Date.now());
+		if (this.unreadableAskedAt.size > 5_000) {
+			this.unreadableAskedAt.delete(this.unreadableAskedAt.keys().next().value as string);
+		}
+		const newest = unreadable[unreadable.length - 1];
+		const next = rows[rows.indexOf(newest) + 1];
+		// The history that arrives is saved by the history handler, which repairs what we hold.
+		const anchor = this.historyAnchorFromStoredMessage(next || newest, conversation.providerChatId);
+		if (anchor && (next || unreadable.length > 1)) {
+			await provider.getMessages(conversation.providerChatId, {
+				limit: 50,
+				loadEarlier: true,
+				anchor,
+				aliases: [...this.conversationMessageAliases(conversation)],
+			});
+		}
+		if (!next) await this.askPhoneAgain(conversation, provider, newest);
+	}
+
+	/** Ask the phone for one stored message and save what it sends; false when it did not answer. */
+	private async askPhoneAgain(
+		conversation: WhatsAppConversation,
+		provider: ReturnType<WhatsAppSyncService['requireProvider']>,
+		message: WhatsAppMessage,
+	): Promise<boolean> {
+		const conversationId = conversation.id;
+		const own = this.historyAnchorFromStoredMessage(message, conversation.providerChatId);
+		// WhatsApp re-sends a single message for two weeks.
+		const recent = Date.now() - +new Date(message.providerTimestamp) < 14 * 24 * 60 * 60_000;
+		const resent =
+			own && recent
+				? await provider
+						.resendMessage?.({ ...own, remoteJid: own.remoteJid || conversation.providerChatId })
+						.catch(() => null)
+				: null;
+		if (resent) {
+			await this.persistMessage(conversation.accountId, { ...resent, chatId: conversation.providerChatId }, null, false, { emitEvents: false });
+			return true;
+		}
 		const next = await this.messageRepo.findOne({
 			where: { conversationId, providerTimestamp: MoreThan(message.providerTimestamp) } as any,
 			order: { providerTimestamp: 'ASC' } as any,
@@ -7465,8 +7544,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		if (copy) {
 			await this.persistMessage(conversation.accountId, { ...copy, chatId: conversation.providerChatId }, null, false, { emitEvents: false });
 		}
-		const result = await this.repairedMessage(message.id, conversation.accountId);
-		return { ...result, reason: result.repaired ? null : copy ? 'still_unsupported' : 'phone_did_not_send' };
+		return Boolean(copy);
 	}
 
 	/** What the chat needs to show a message after "try again", with its pictures. */

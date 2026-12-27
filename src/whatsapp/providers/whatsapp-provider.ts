@@ -378,6 +378,13 @@ export interface WhatsAppProvider {
 	): Promise<any>;
 	starMessage(providerMessageId: string, starred: boolean): Promise<any>;
 	pinMessage(providerMessageId: string, pinned: boolean): Promise<any>;
+	/** Ask the phone for one message we hold no readable copy of; null when it does not answer. */
+	resendMessage?(key: {
+		id: string;
+		remoteJid: string;
+		fromMe: boolean;
+		participant?: string | null;
+	}): Promise<NormalizedWhatsAppMessage | null>;
 	getMessageInfo(providerMessageId: string): Promise<any>;
 	markChatRead(chatId: string): Promise<any>;
 	/**

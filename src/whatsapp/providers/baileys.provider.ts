@@ -2899,6 +2899,27 @@ export class BaileysProvider implements WhatsAppProvider {
 		return null;
 	}
 
+	/** Ask the phone for one message we hold no readable copy of (someone opened its chat). */
+	async resendMessage(key: { id: string; remoteJid: string; fromMe: boolean; participant?: string | null }) {
+		const sock = this.socket;
+		if (!sock || this.state !== 'connected' || typeof sock.requestPlaceholderResend !== 'function') return null;
+		const arrived = () => Boolean(this.rawByMessageId.get(key.id)?.message);
+		if (!arrived()) {
+			await this.phoneRequests.run('placeholder_resend', key.id, async () => {
+				await sock.requestPlaceholderResend({
+					remoteJid: toBaileysJid(key.remoteJid) || key.remoteJid,
+					id: key.id,
+					fromMe: key.fromMe,
+					participant: key.participant || undefined,
+				});
+				const started = Date.now();
+				while (!arrived() && Date.now() - started < 8_000) await waitMs(400);
+				return arrived();
+			});
+		}
+		return arrived() ? this.findMessage(key.id) : null;
+	}
+
 	private async requestMessageFromPhone(
 		chatId: string,
 		providerMessageId: string,
