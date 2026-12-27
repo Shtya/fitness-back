@@ -134,6 +134,8 @@ import {
 } from '../utils/whatsapp-assignee-unread';
 
 function hasChatVisibleContent(normalized: Partial<NormalizedWhatsAppMessage> | null | undefined) {
+	// Deleted before we got it: no content, shown as "This message was deleted".
+	if (normalized?.deletedMode) return true;
 	const text = String(normalized?.text || '')
 		.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\u00AD]/g, '')
 		.trim();
@@ -571,6 +573,7 @@ type ConversationPreviewMessage = Pick<
 	WhatsAppMessage,
 	'id' | 'providerMessageId' | 'text' | 'type' | 'direction' | 'status' | 'providerTimestamp'
 > & {
+	deletedMode?: WhatsAppMessage['deletedMode'];
 	isViewOnce?: boolean;
 	reactions?: Array<{
 		id?: string;
@@ -2233,13 +2236,20 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 
 		const providerIds = incoming.map((item) => item.providerMessageId);
 		const existingIds = new Set<string>();
+		const deletedOnPhone = new Map(
+			incoming.filter((item) => item.deletedMode).map((item) => [item.providerMessageId, item]),
+		);
 		for (let index = 0; index < providerIds.length; index += 200) {
 			const slice = providerIds.slice(index, index + 200);
 			const rows = await this.messageRepo.find({
 				where: { accountId, providerMessageId: In(slice) },
-				select: ['providerMessageId'],
+				select: ['id', 'conversationId', 'providerMessageId', 'deletedMode'],
 			});
-			for (const row of rows) existingIds.add(row.providerMessageId);
+			for (const row of rows) {
+				existingIds.add(row.providerMessageId);
+				const deleted = deletedOnPhone.get(row.providerMessageId);
+				if (deleted) await this.markDeletedFromHistory(accountId, row, deleted);
+			}
 		}
 
 		const fresh = incoming.filter((item) => !existingIds.has(item.providerMessageId));
@@ -2270,6 +2280,8 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				quotedProviderMessageId: item.quotedProviderMessageId || null,
 				isStarred: Boolean(item.isStarred),
 				isForwarded: Boolean(item.isForwarded),
+				deletedMode: item.deletedMode || 'none',
+				providerDeletedAt: item.deletedAt || null,
 				providerTimestamp: timestamp,
 				raw: safeProviderMetadata(item.raw),
 				created_at: now,
@@ -2364,6 +2376,24 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			`History persist account=${accountId} chats=${byChat.size} incoming=${incoming.length} inserted=${fresh.length} durationMs=${Date.now() - started} queueDepth=${this.historyPersistPending}`,
 		);
 		return { inserted: fresh.length };
+	}
+
+	/** Deleted on WhatsApp while we were not connected: say so, and keep our copy of its content. */
+	private async markDeletedFromHistory(
+		accountId: string,
+		row: Pick<WhatsAppMessage, 'id' | 'conversationId' | 'deletedMode'>,
+		deleted: NormalizedWhatsAppMessage,
+	) {
+		if (!deleted.deletedMode || (row.deletedMode && row.deletedMode !== 'none')) return;
+		const changes = { deletedMode: deleted.deletedMode, providerDeletedAt: deleted.deletedAt || new Date() };
+		await this.messageRepo.update(row.id, changes);
+		Object.assign(row, changes);
+		await this.emitScopedConversationEvent(
+			row.conversationId,
+			'message_updated',
+			{ messageId: row.id, changes },
+			accountId,
+		);
 	}
 
 	private clearBootstrapUnlock(accountId: string) {
@@ -3529,6 +3559,10 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				status: normalized.fromMe ? WhatsAppMessageStatus.SENT : WhatsAppMessageStatus.DELIVERED,
 			});
 		}
+		if (existing && normalized.deletedMode) {
+			await this.markDeletedFromHistory(accountId, existing, normalized);
+			return existing;
+		}
 		if (existing) {
 			// Saved as "not supported" by an older server (e.g. a business template before templates
 			// were read): a copy we can read now replaces the error card with the real message.
@@ -3641,6 +3675,8 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 					quotedProviderMessageId: normalized.quotedProviderMessageId || null,
 					isStarred: Boolean(normalized.isStarred),
 					isForwarded: Boolean(normalized.isForwarded),
+					deletedMode: normalized.deletedMode || 'none',
+					providerDeletedAt: normalized.deletedAt || null,
 					providerTimestamp:
 						normalized.timestampReliable !== false && normalized.timestamp?.getTime?.() > 0
 							? normalized.timestamp
@@ -5173,11 +5209,12 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 						m.type,
 						m.direction,
 						m.status,
+						m.deleted_mode AS "deletedMode",
 						m.provider_timestamp AS "providerTimestamp"
 					FROM whatsapp_messages m
 					WHERE m.conversation_id = c.id
 						AND m.deleted_at IS NULL
-						AND (NULLIF(BTRIM(m.text), '') IS NOT NULL OR LOWER(m.type) = ANY($2))
+						AND (NULLIF(BTRIM(m.text), '') IS NOT NULL OR LOWER(m.type) = ANY($2) OR m.deleted_mode = 'everyone')
 					ORDER BY m.provider_timestamp DESC, m.created_at DESC
 					LIMIT 1
 				) lm`,
@@ -6984,6 +7021,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			senderName: item.contactName || null,
 			isStarred: Boolean(item.isStarred),
 			isForwarded: Boolean(item.isForwarded),
+			deletedMode: item.deletedMode || 'none',
 			attachments: (item.attachments || [])
 				.filter(attachment => attachment?.type)
 				.map((attachment, index) => ({

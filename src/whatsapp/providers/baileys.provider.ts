@@ -2612,9 +2612,12 @@ export class BaileysProvider implements WhatsAppProvider {
 	 */
 	private ingestHistoryRawMessages(messages: any[]): NormalizedWhatsAppMessage[] {
 		const historyMessages: NormalizedWhatsAppMessage[] = [];
+		const deleted: NormalizedWhatsAppMessage[] = [];
 		for (const raw of messages) {
 			if (this.rememberStatus(raw)) continue;
-			if (this.ingestRevoke(raw)) continue;
+			const tombstone = this.deletedHistoryMessage(raw);
+			if (tombstone) deleted.push(tombstone);
+			if (this.ingestRevoke(raw) || tombstone) continue;
 			if (this.ingestEdit(raw)) continue;
 			if (this.ingestReaction(raw)) continue;
 			const normalized = this.normalizeWaMessage(raw);
@@ -2627,7 +2630,67 @@ export class BaileysProvider implements WhatsAppProvider {
 			this.rememberHistoryMessageId(normalized.providerMessageId);
 			historyMessages.push(normalized);
 		}
+		// Last, because the phone may list a deletion before the message it deleted.
+		const byId = new Map(historyMessages.map((item) => [item.providerMessageId, item]));
+		for (const item of deleted) {
+			const known = byId.get(item.providerMessageId);
+			if (known) {
+				known.deletedMode = 'everyone';
+				known.deletedAt = known.deletedAt || item.deletedAt;
+				continue;
+			}
+			byId.set(item.providerMessageId, item);
+			if (!this.findRememberedMessage(item.providerMessageId)) this.rememberMessage(item);
+			this.rememberHistoryMessageId(item.providerMessageId);
+			historyMessages.push(item);
+		}
 		return historyMessages;
+	}
+
+	/**
+	 * A message deleted for everyone before this history was sent. The phone keeps only its place
+	 * (who, when), either as an empty "revoked" entry or as the deletion itself pointing at the
+	 * message. Returned without content, so the chat shows "This message was deleted".
+	 */
+	private deletedHistoryMessage(raw: any): NormalizedWhatsAppMessage | null {
+		if (!raw?.key || isStatusBroadcastJid(jidOf(raw.key.remoteJid) || String(raw.key.remoteJid || ''))) return null;
+		const protocol = unwrapMessageContent(raw.message)?.protocolMessage;
+		const type = protocol ? protocol.type ?? 0 : null;
+		const revoke = type === 0 || type === 'REVOKE';
+		const targetId = revoke ? String(protocol.key?.id || '').trim() : '';
+		const stub = raw.messageStubType;
+		const emptyRevoked = !raw.message && [1, 132, 'REVOKE', 'ADMIN_REVOKE'].includes(stub);
+		if (!targetId && !emptyRevoked) return null;
+		const key = { ...raw.key };
+		if (targetId) {
+			key.id = targetId;
+			// A group admin can delete someone else's message: the deletion names its author.
+			const author = String(protocol.key?.participant || '');
+			if (jidOf(raw.key.remoteJid).endsWith('@g.us') && author) {
+				key.participant = author;
+				key.fromMe = raw.key.fromMe
+					? Boolean(protocol.key.fromMe)
+					: [...this.getOwnJids()].some((own) => jidOf(own) === jidOf(author));
+			}
+		} else if (!key.participant && raw.participant) {
+			key.participant = raw.participant;
+		}
+		// Read the ids and the time exactly as for any message, then drop the stand-in text.
+		const base = this.normalizeWaMessage({
+			key,
+			messageTimestamp: raw.messageTimestamp,
+			pushName: raw.pushName,
+			message: { conversation: '-' },
+		});
+		if (!base) return null;
+		return {
+			...base,
+			text: null,
+			deletedMode: 'everyone',
+			deletedAt: targetId && raw.messageTimestamp ? toDate(raw.messageTimestamp) : null,
+			raw: { key, messageTimestamp: raw.messageTimestamp, __fromHistory: true },
+			__fromHistory: true,
+		} as NormalizedWhatsAppMessage;
 	}
 
 	/** Bundles already imported (or being imported) in this process, by message id. */

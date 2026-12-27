@@ -125,6 +125,10 @@ export interface NormalizedWhatsAppMessage {
 	quotedProviderMessageId?: string | null;
 	isForwarded?: boolean;
 	isStarred?: boolean;
+	/** Deleted for everyone before we got it: the phone sends who and when, not the content. */
+	deletedMode?: 'everyone';
+	/** When it was deleted, if the phone said. */
+	deletedAt?: Date | null;
 	contactName?: string | null;
 	attachments?: NormalizedWhatsAppAttachment[];
 	location?: {
