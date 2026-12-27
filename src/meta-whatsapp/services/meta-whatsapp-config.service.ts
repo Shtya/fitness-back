@@ -224,26 +224,35 @@ export class MetaWhatsAppConfigService {
 				phoneNumberId: runtime.config.phoneNumberId!,
 				wabaId: runtime.config.wabaId,
 			});
+			await this.cloudApi.subscribeAppToWaba(runtime.secrets.accessToken, result.wabaId);
 			runtime.config.displayPhoneNumber = result.displayPhoneNumber;
 			runtime.config.wabaId = result.wabaId;
 			runtime.config.connectionStatus = MetaWaConnectionStatus.CONNECTED;
 			runtime.config.lastValidatedAt = new Date();
 			runtime.config.lastError = null;
 			await this.configRepo.save(runtime.config);
-			await this.activity.log('credentials.validated', userId, {
-				displayPhoneNumber: result.displayPhoneNumber,
-				verifiedName: result.verifiedName,
-				wabaId: result.wabaId,
-			});
+			await this.activity.log(
+				'credentials.validated',
+				userId,
+				{
+					displayPhoneNumber: result.displayPhoneNumber,
+					verifiedName: result.verifiedName,
+					wabaId: result.wabaId,
+				},
+				runtime.config.id,
+			);
 			return { ok: true, ...result, status: await this.getPublicStatus(userId) };
 		} catch (error) {
 			runtime.config.connectionStatus = MetaWaConnectionStatus.ERROR;
 			runtime.config.lastError =
 				error instanceof Error ? error.message : 'Validation failed';
 			await this.configRepo.save(runtime.config);
-			await this.activity.log('credentials.validation_failed', userId, {
-				error: runtime.config.lastError,
-			});
+			await this.activity.log(
+				'credentials.validation_failed',
+				userId,
+				{ error: runtime.config.lastError },
+				runtime.config.id,
+			);
 			throw error;
 		}
 	}
@@ -905,14 +914,18 @@ export class MetaWhatsAppConfigService {
 		return { config, secrets };
 	}
 
-	async resolveSecretsByPhoneNumberId(phoneNumberId: string): Promise<{
-		config: MetaWhatsAppConfig;
-		secrets: MetaWhatsAppSecrets;
-	} | null> {
+	/**
+	 * Every account that saved this number, the one in use first: a number can also sit in an
+	 * account that was set up earlier and switched off, and that one must not take the messages.
+	 */
+	async listRuntimesByPhoneNumberId(phoneNumberId: string) {
 		const id = String(phoneNumberId || '').trim();
-		if (!id) return null;
-		const config = await this.configRepo.findOne({ where: { phoneNumberId: id } });
-		return this.safeRuntime(config);
+		if (!id) return [];
+		const rows = await this.configRepo.find({
+			where: { phoneNumberId: id },
+			order: { enabled: 'DESC', updatedAt: 'DESC' },
+		});
+		return rows.map(row => this.safeRuntime(row)).filter(runtime => runtime !== null);
 	}
 
 	async resolveSecretsByVerifyToken(token: string): Promise<{

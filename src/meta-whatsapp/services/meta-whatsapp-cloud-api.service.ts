@@ -161,6 +161,20 @@ export class MetaWhatsAppCloudApiService {
 		);
 	}
 
+	/**
+	 * Ask Meta to send this WABA's messages to the app the token belongs to. The webhook set in
+	 * the app is not enough: without this, incoming messages never leave Meta. Safe to repeat.
+	 */
+	async subscribeAppToWaba(accessToken: string, wabaId: string) {
+		try {
+			await this.request('POST', `/${wabaId}/subscribed_apps`, accessToken);
+		} catch (err: any) {
+			throw new BadRequestException(
+				this.explainWhatsAppAccessError(this.errText(err), { wabaId, stage: 'subscribe' }),
+			);
+		}
+	}
+
 	/** The WABA ID the user entered; Meta offers no way to look it up from a phone number. */
 	requireWabaId(input: { phoneNumberId?: string | null; wabaId?: string | null }) {
 		const wabaId = String(input.wabaId || '').trim();

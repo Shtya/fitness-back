@@ -54,10 +54,12 @@ export class MetaWhatsAppWebhookService {
 				? payload
 				: this.parseWebhookJson(rawBody);
 		const phoneNumberId = this.extractPhoneNumberId(parsed);
-		const runtime = phoneNumberId
-			? await this.configService.resolveSecretsByPhoneNumberId(phoneNumberId)
-			: null;
-		if (!runtime?.secrets.appSecret) {
+		const candidates = phoneNumberId
+			? (await this.configService.listRuntimesByPhoneNumberId(phoneNumberId)).filter(
+					c => c.secrets.appSecret,
+				)
+			: [];
+		if (!candidates.length) {
 			this.logger.warn('Rejected Meta webhook: App Secret not configured for this phone number');
 			throw new UnauthorizedException('App secret not configured');
 		}
@@ -65,19 +67,17 @@ export class MetaWhatsAppWebhookService {
 			this.logger.warn(
 				'Rejected Meta webhook: missing rawBody (signature cannot be verified). Restart API with Nest rawBody enabled.',
 			);
-			await this.activity.log('webhook.raw_body_missing', null, {}, runtime.config.id);
+			await this.activity.log('webhook.raw_body_missing', null, {}, candidates[0].config.id);
 			throw new UnauthorizedException('Missing raw request body for signature verification');
 		}
-		const valid = this.crypto.verifyMetaSignature(
-			rawBody,
-			signatureHeader,
-			runtime.secrets.appSecret,
+		const runtime = candidates.find(c =>
+			this.crypto.verifyMetaSignature(rawBody, signatureHeader, c.secrets.appSecret),
 		);
-		if (!valid) {
+		if (!runtime) {
 			this.logger.warn('Rejected Meta webhook: invalid signature (check App Secret)');
 			await this.activity.log('webhook.signature_invalid', null, {
 				hasSignature: Boolean(signatureHeader),
-			}, runtime.config.id);
+			}, candidates[0].config.id);
 			throw new UnauthorizedException('Invalid Meta signature');
 		}
 

@@ -9,12 +9,14 @@ describe('Meta WhatsApp: verify connection', () => {
 	let paths: string[];
 	let numbers: any;
 	let waba: any;
+	let refuseSubscribe: boolean;
 	const service = new MetaWhatsAppCloudApiService({ get: () => undefined } as any);
 	const verify = (wabaId: string | null = WABA) =>
 		service.validateCredentials({ accessToken: 't', phoneNumberId: PHONE, wabaId });
 
 	beforeEach(() => {
 		paths = [];
+		refuseSubscribe = false;
 		numbers = { data: [{ id: PHONE }] };
 		waba = { id: WABA, name: 'Gym' };
 		// Answers the way Graph does: a field the node does not have is error #100.
@@ -34,6 +36,11 @@ describe('Meta WhatsApp: verify connection', () => {
 			} else if (path.startsWith(`/${WABA}/phone_numbers`)) body = numbers;
 			else if (path.startsWith(`/${WABA}/message_templates`)) body = { data: [] };
 			else if (path.startsWith(`/${WABA}?`)) body = waba;
+			else if (path.endsWith('/subscribed_apps')) {
+				body = refuseSubscribe
+					? { error: { code: 200, message: 'Permissions error' } }
+					: { success: true };
+			}
 			return { ok: !body.error, status: body.error ? 400 : 200, json: async () => body };
 		}) as any;
 	});
@@ -64,6 +71,16 @@ describe('Meta WhatsApp: verify connection', () => {
 	it('shows the error Meta gives for the WABA', async () => {
 		waba = { error: { code: 190, message: 'Invalid OAuth access token' } };
 		await expect(verify()).rejects.toThrow(/Invalid OAuth access token/);
+	});
+
+	it('subscribes the app to the WABA, and shows why when Meta refuses', async () => {
+		await service.subscribeAppToWaba('t', WABA);
+		expect(global.fetch).toHaveBeenCalledWith(
+			expect.stringContaining(`/${WABA}/subscribed_apps`),
+			expect.objectContaining({ method: 'POST' }),
+		);
+		refuseSubscribe = true;
+		await expect(service.subscribeAppToWaba('t', WABA)).rejects.toThrow(/Permissions error/);
 	});
 
 	it.each([null, '', PHONE])('asks for the WABA ID when it is %p', async value => {
