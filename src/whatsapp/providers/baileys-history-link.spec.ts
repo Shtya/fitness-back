@@ -21,13 +21,9 @@ describe('full history at link time', () => {
 		expect(shouldSyncFullHistory()).toBe(true);
 	});
 
-	it('links a new device as WhatsApp Desktop, so WhatsApp sends the full archive', () => {
-		expect(pickLinkBrowser(Browsers, { paired: false, fullHistory: true })).toEqual(['Mac OS', 'Desktop', '14.4.1']);
-	});
-
-	it('keeps an already linked device as it was linked', () => {
-		expect(pickLinkBrowser(Browsers, { paired: true, fullHistory: true })).toEqual(['Ubuntu', 'Chrome', '22.04.4']);
-		expect(pickLinkBrowser(Browsers, { paired: false, fullHistory: false })).toEqual(['Ubuntu', 'Chrome', '22.04.4']);
+	it('never links as the desktop app: WhatsApp closes that connection before sending a QR', () => {
+		expect(pickLinkBrowser(Browsers)).toEqual(['Ubuntu', 'Chrome', '22.04.4']);
+		expect(pickLinkBrowser(undefined)).toEqual(['Ubuntu', 'Chrome', '22.04.4']);
 	});
 });
 

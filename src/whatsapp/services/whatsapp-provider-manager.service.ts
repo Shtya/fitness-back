@@ -906,7 +906,9 @@ export class WhatsAppProviderManagerService
 			lastError: null,
 		});
 		const provider = this.createProvider(account);
-		provider.onEvent((event) => this.handleEvent(accountId, event));
+		provider.onEvent((event) => {
+			if (!this.yieldedProviders.has(provider)) return this.handleEvent(accountId, event);
+		});
 		this.providers.set(accountId, provider);
 		this.connectStartedAt.set(accountId, Date.now());
 		await provider.connect();

@@ -142,18 +142,12 @@ export function autoPhoneSyncEnabled() {
 }
 
 /**
- * The device name sent to WhatsApp. WhatsApp only sends the full archive to a desktop app
- * (Baileys marks the link as macOS/Windows desktop only for "<Mac OS|Windows>, Desktop" with full
- * history on); as "Chrome" it is treated as WhatsApp Web. A device that is already linked keeps
- * the name it was linked with, so its session is not disturbed.
+ * The device name sent to WhatsApp. Never "<Mac OS|Windows>, Desktop": with full history on,
+ * Baileys then says it is the desktop app, and WhatsApp closes that connection (428) before it
+ * sends any QR, so no new number could be linked (checked against WhatsApp on 2026-12-27).
  */
-export function pickLinkBrowser(
-	browsers: any,
-	options: { paired: boolean; fullHistory: boolean },
-): [string, string, string] {
-	const web = browsers?.ubuntu?.('Chrome') || browsers?.macOS?.('Chrome') || ['Ubuntu', 'Chrome', '22.04.4'];
-	if (options.paired || !options.fullHistory) return web;
-	return browsers?.macOS?.('Desktop') || ['Mac OS', 'Desktop', '14.4.1'];
+export function pickLinkBrowser(browsers: any): [string, string, string] {
+	return browsers?.ubuntu?.('Chrome') || ['Ubuntu', 'Chrome', '22.04.4'];
 }
 
 /** Phone opened/read the chat → unreadCount 0. Marked unread is -1. Missing stays prev. */
@@ -3468,10 +3462,7 @@ export class BaileysProvider implements WhatsAppProvider {
 			shouldSyncHistoryMessage: ({ syncType }: { syncType?: number }) =>
 				syncType !== fullSyncType || shouldSyncFullHistory() || this.fullSyncPending(),
 			connectTimeoutMs: 60_000,
-			browser: pickLinkBrowser(Browsers, {
-				paired: Boolean(state?.creds?.me?.id),
-				fullHistory: shouldSyncFullHistory(),
-			}),
+			browser: pickLinkBrowser(Browsers),
 			msgRetryCounterCache: this.msgRetryCounterCache,
 			getMessage: (key: any) => this.getMessageForRetry(key),
 			cachedGroupMetadata: (jid: string) => this.getCachedGroupMetadata(jid),
