@@ -53,6 +53,7 @@ import { REPAIR_INBOX_ORDER_SQL, shouldAdvanceLastMessageAt } from '../utils/wha
 import { matchConversationSearch, onlyConversationsWithMessages, escapeLike } from '../utils/whatsapp-inbox-visibility';
 import { sanitizeBaileysWaMessage } from '../utils/baileys-media-raw';
 import { rereadUnsupportedRaw, unreadableContentForStorage } from '../providers/baileys.provider';
+import { type WhatsAppRichImage, richImageAttachments } from '../utils/whatsapp-message-kinds';
 import {
 	buildWhatsAppGroupReceiptView,
 	whatsAppReceiptBaseKey,
@@ -483,7 +484,9 @@ function persistableMessageRaw(normalized: NormalizedWhatsAppMessage, currentRaw
 	const merged = mergeContactIntoPersistableRaw(mergeLocationIntoRaw(base, location), enriched);
 	// A message we cannot read keeps its whole content, so a newer server reads it on the next open.
 	const unreadable = unreadableContentForStorage(enriched);
-	return unreadable ? { ...(merged || {}), ...unreadable } : merged;
+	const richImages = enriched.richImages || currentRaw?.richImages;
+	const kept = richImages ? { ...(merged || {}), richImages } : merged;
+	return unreadable ? { ...(kept || {}), ...unreadable } : kept;
 }
 
 function defaultPhoneCountryCode(): string {
@@ -958,6 +961,33 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		this.deadLetters?.start((entry) =>
 			this.persistMessage(entry.accountId, entry.message, null, true, { emitEvents: true }),
 		);
+		void this.rereadSavedMessages().catch((error) =>
+			this.logger.warn(`[WA] reading saved messages again failed: ${error?.message || error}`),
+		);
+	}
+
+	/**
+	 * Messages saved as "not supported" whose content was kept: read them again once at start, so the
+	 * chat list shows their words too (opening a chat repairs only the messages on its page).
+	 */
+	private async rereadSavedMessages() {
+		const ids = (
+			await this.messageRepo.find({
+				where: { type: 'unsupported' } as any,
+				select: ['id'],
+				order: { providerTimestamp: 'DESC' } as any,
+				take: 2000,
+			})
+		).map((row) => row.id);
+		let repaired = 0;
+		for (let at = 0; at < ids.length; at += 100) {
+			const rows = await this.messageRepo.find({ where: { id: In(ids.slice(at, at + 100)) }, relations: ['attachments'] });
+			for (const row of rows) {
+				const message = rereadUnsupportedRaw(row.raw);
+				if (message && (await this.repairUnsupportedRow(row, message).catch(() => false))) repaired += 1;
+			}
+		}
+		if (repaired) this.logger.log(`[WA] ${repaired} saved message(s) can be shown now`);
 	}
 
 	/** Live, newly persisted inbound messages only (no history, no fromMe, no duplicates). */
@@ -1608,7 +1638,13 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 	/** Edits can land before the original row is persisted — retry briefly, like receipts. */
 	private async persistMessageEdit(
 		accountId: string,
-		event: { providerMessageId: string; text: string; editedAt: Date; fromMe: boolean },
+		event: {
+			providerMessageId: string;
+			text: string;
+			editedAt: Date;
+			fromMe: boolean;
+			aiReply?: { images: WhatsAppRichImage[] } | null;
+		},
 		attempt = 0,
 	): Promise<void> {
 		const message = await this.messageRepo.findOne({
@@ -1633,6 +1669,10 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			}
 			return;
 		}
+		if (event.aiReply) {
+			await this.persistAiReplyEdit(accountId, message, event.text, event.aiReply.images);
+			return;
+		}
 		const editHistory = appendWhatsAppEditHistory(message.editHistory, {
 			previousText: message.text,
 			text: event.text,
@@ -1655,6 +1695,37 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			},
 			accountId,
 		);
+	}
+
+	/** A growing Meta AI reply replaces its text, without an "edited" mark, and may bring pictures. */
+	private async persistAiReplyEdit(
+		accountId: string,
+		{ id, conversationId }: { id: string; conversationId: string },
+		text: string,
+		images: WhatsAppRichImage[],
+	): Promise<void> {
+		const message = await this.messageRepo.findOne({ where: { id }, relations: ['attachments'] });
+		if (!message) return;
+		const changes: any = text ? { text } : {};
+		// Its first piece can be empty, and is then saved as "not supported".
+		if (String(message.type || '').toLowerCase() === 'unsupported') Object.assign(changes, { type: 'text', text });
+		if (images.length && !message.attachments?.length) {
+			changes.type = 'image';
+			const raw = { ...((message.raw as any) || {}), richImages: images };
+			await this.messageRepo.update(id, { ...changes, raw } as any);
+			const saved = await this.attachmentRepo.save(
+				richImageAttachments(message.providerMessageId, images).map((item) =>
+					this.attachmentRepo.create({ ...item, messageId: id, storagePath: null, downloadStatus: 'pending' } as any),
+				) as any,
+			);
+			changes.attachments = saved;
+			this.queuePendingAttachmentDownloads([{ ...message, accountId, raw, attachments: saved } as any], accountId);
+		} else if (Object.keys(changes).length) {
+			await this.messageRepo.update(id, changes);
+		} else {
+			return;
+		}
+		await this.emitScopedConversationEvent(conversationId, 'message_updated', { messageId: id, changes }, accountId);
 	}
 
 	/** Group member receipts can land before the sent row is persisted — retry briefly. */
@@ -7054,7 +7125,8 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				if (this.mediaDownloadGaveUp.has(attachment.id)) continue;
 				// Skip envelopes that cannot decrypt yet (no mediaKey/path) unless
 				// the file was already marked failed — then retry after raw refresh.
-				if (rawScore < 5 && attachment.downloadStatus !== 'failed') continue;
+				// (Pictures of a Meta AI reply are plain links and have none.)
+				if (rawScore < 5 && !(message as any).raw?.richImages && attachment.downloadStatus !== 'failed') continue;
 				ranked.push({
 					id: attachment.id,
 					priority: mediaPrefetchPriority(attachment.type),
@@ -7360,12 +7432,14 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 	}
 
 	/**
-	 * "Try again" on a message saved as not supported: ask the phone for it once more (the page of
-	 * history just before the next message), so a server that can read it now stores it properly.
+	 * "Try again" on a message saved as not supported: read the copy kept with it, and if that does
+	 * not help ask the phone for it once more (the page of history just before the next message).
 	 */
 	async refetchUnsupportedMessage(user: User, conversationId: string, messageId: string) {
 		const { conversation, message, provider } = await this.resolveMessageAction(user, conversationId, messageId, false);
 		if (String(message.type || '').toLowerCase() !== 'unsupported') return { repaired: true, type: message.type, text: message.text };
+		const stored = rereadUnsupportedRaw(message.raw);
+		if (stored && (await this.repairUnsupportedRow(message, stored))) return this.repairedMessage(message.id, conversation.accountId);
 		if (!message.providerTimestamp) return { repaired: false, reason: 'no_time' };
 		const next = await this.messageRepo.findOne({
 			where: { conversationId, providerTimestamp: MoreThan(message.providerTimestamp) } as any,
@@ -7391,14 +7465,18 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		if (copy) {
 			await this.persistMessage(conversation.accountId, { ...copy, chatId: conversation.providerChatId }, null, false, { emitEvents: false });
 		}
-		const after = await this.messageRepo.findOne({ where: { id: message.id }, relations: ['attachments'] });
+		const result = await this.repairedMessage(message.id, conversation.accountId);
+		return { ...result, reason: result.repaired ? null : copy ? 'still_unsupported' : 'phone_did_not_send' };
+	}
+
+	/** What the chat needs to show a message after "try again", with its pictures. */
+	private async repairedMessage(messageId: string, accountId: string) {
+		const after = await this.messageRepo.findOne({ where: { id: messageId }, relations: ['attachments'] });
 		const repaired = String(after?.type || '').toLowerCase() !== 'unsupported';
-		return {
-			repaired,
-			reason: repaired ? null : copy ? 'still_unsupported' : 'phone_did_not_send',
-			type: after?.type,
-			text: after?.text,
-		};
+		if (after && repaired && after.attachments?.length) this.queuePendingAttachmentDownloads([after], accountId);
+		if (after) prepareMessagesForClient([after]);
+		const { type, text, attachments } = after || ({} as Partial<WhatsAppMessage>);
+		return { repaired, reason: null as string | null, type, text, attachments };
 	}
 
 	async forwardMessage(

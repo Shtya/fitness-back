@@ -1,3 +1,5 @@
+import type { WhatsAppRichImage } from '../utils/whatsapp-message-kinds';
+
 export type WhatsAppProviderEvent =
 	| { type: 'qr'; qr: string }
 	| { type: 'pairing_code'; code: string }
@@ -35,6 +37,8 @@ export type WhatsAppProviderEvent =
 			text: string;
 			editedAt: Date;
 			fromMe: boolean;
+			/** Meta AI writes its reply bit by bit, each time as an edit of the same message. */
+			aiReply?: { images: WhatsAppRichImage[] } | null;
 	  }
 	| { type: 'status_changed' }
 	/** Contacts who opened one of our own stories. */
@@ -141,6 +145,8 @@ export interface NormalizedWhatsAppMessage {
 		isLive?: boolean;
 		previewDataUrl?: string | null;
 	} | null;
+	/** Links of the pictures in a Meta AI reply. */
+	richImages?: WhatsAppRichImage[];
 	raw?: any;
 }
 

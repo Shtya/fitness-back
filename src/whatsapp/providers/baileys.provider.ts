@@ -21,6 +21,13 @@ import {
 } from './whatsapp-provider';
 import { loadBaileysModule } from './baileys-loader';
 import {
+	downloadRichImage,
+	extraMessageText,
+	extraWrappedMessage,
+	richImageAttachments,
+	richImagesOf,
+} from '../utils/whatsapp-message-kinds';
+import {
 	historyNotificationKey,
 	readHistorySync,
 	statusMessagesOfHistory,
@@ -918,6 +925,7 @@ function unwrapMessageContent(message: any): any {
 		message.groupMentionedMessage?.message ||
 		message.botInvokeMessage?.message ||
 		message.associatedChildMessage?.message ||
+		extraWrappedMessage(message) ||
 		message
 	);
 }
@@ -945,6 +953,7 @@ function contextInfoOf(content: any) {
 		content.stickerMessage?.contextInfo ||
 		content.locationMessage?.contextInfo ||
 		content.liveLocationMessage?.contextInfo ||
+		content.richResponseMessage?.contextInfo ||
 		null
 	);
 }
@@ -1009,6 +1018,7 @@ function messageText(message: any): string {
 		message.pollCreationMessage?.name ||
 		message.pollCreationMessageV3?.name ||
 		message.eventMessage?.name ||
+		extraMessageText(message) ||
 		''
 	);
 }
@@ -3269,11 +3279,20 @@ export class BaileysProvider implements WhatsAppProvider {
 	}
 
 	private emitEdit(providerMessageId: string, edited: any, editedAt: Date, fromMe: boolean) {
-		const text = messageText(unwrapMessageContent(edited)).trim();
-		if (!providerMessageId || !text) return;
+		const content = unwrapMessageContent(edited);
+		const text = messageText(content).trim();
+		const aiReply = content?.richResponseMessage ? { images: richImagesOf(content) } : null;
+		if (!providerMessageId || (!text && !aiReply?.images.length)) return;
 		const remembered = this.findRememberedMessage(providerMessageId);
-		if (remembered) (remembered as any).text = text;
-		this.emit({ type: 'message_edited', providerMessageId, text, editedAt, fromMe });
+		if (remembered && text) (remembered as any).text = text;
+		this.emit({
+			type: 'message_edited',
+			providerMessageId,
+			text,
+			editedAt,
+			fromMe,
+			...(aiReply ? { aiReply } : {}),
+		});
 	}
 
 	private ingestReaction(raw: any): boolean {
@@ -3382,6 +3401,11 @@ export class BaileysProvider implements WhatsAppProvider {
 				});
 			}
 		}
+		const richImages = type === 'text' ? richImagesOf(content) : [];
+		if (richImages.length) {
+			type = 'image';
+			attachments.push(...richImageAttachments(id, richImages));
+		}
 		if (
 			!viewOnceStub &&
 			type === 'text' &&
@@ -3437,6 +3461,7 @@ export class BaileysProvider implements WhatsAppProvider {
 			attachments,
 			location: viewOnceStub ? null : extractWhatsAppLocation({ type, raw }),
 			raw: viewOnceStub ? { ...raw, isViewOnce: true } : raw,
+			...(richImages.length ? { richImages } : {}),
 		});
 	}
 
@@ -5427,6 +5452,9 @@ export class BaileysProvider implements WhatsAppProvider {
 		providerMessageId: string,
 		options: { rawHint?: any; toFile?: string; allowPhoneRequest?: boolean } = {},
 	) {
+		// a plain link inside the message, so it needs neither the socket nor a media key
+		const richImage = await downloadRichImage(providerMessageId, options.rawHint);
+		if (richImage) return richImage;
 		await this.waitUntilConnected();
 		const requested = String(providerMessageId || '').trim();
 		// the sound of a sticker with sound: same message, its clip instead of its picture
