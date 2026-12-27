@@ -2269,7 +2269,30 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			}
 		}
 
-		const fresh = incoming.filter((item) => !existingIds.has(item.providerMessageId));
+		let fresh = incoming.filter((item) => !existingIds.has(item.providerMessageId));
+		// A deleted message comes under the id of its deletion: one we already hold as deleted, at the
+		// same moment, is the same message and must not appear twice.
+		if (fresh.some((item) => item.deletedMode)) {
+			const held = await this.messageRepo.find({
+				where: {
+					conversationId: In([...conversationByChatId.values()].map((item) => item.id)),
+					deletedMode: 'everyone',
+				},
+				select: ['id', 'conversationId', 'direction', 'providerTimestamp'],
+			});
+			fresh = fresh.filter(
+				(item) =>
+					!item.deletedMode ||
+					item.text ||
+					item.attachments?.length ||
+					!held.some(
+						(row) =>
+							row.conversationId === conversationByChatId.get(item.chatId)?.id &&
+							(row.direction === WhatsAppMessageDirection.OUTBOUND) === Boolean(item.fromMe) &&
+							Math.abs(+new Date(row.providerTimestamp) - +new Date(item.timestamp)) <= 2_000,
+					),
+			);
+		}
 		if (!fresh.length) return { inserted: 0 };
 
 		const now = new Date();
@@ -2437,12 +2460,14 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 					relations: ['attachments'],
 				})
 			: [];
-		for (const source of sources) {
-			const row = wanted.get(source.providerMessageId);
+		// Same id and same moment: the same message.
+		const pairs = sources
+			.map((source) => ({ source, row: wanted.get(source.providerMessageId) }))
+			.filter(({ source, row }) => row && Math.abs(+new Date(source.providerTimestamp) - +new Date(row.providerTimestamp)) < 10 * 60_000);
+		const left = [...wanted.values()].filter((row) => !pairs.some((pair) => pair.row === row));
+		if (left.length) pairs.push(...(await this.findDeletedCopiesByTime(conversation, rows, left)));
+		for (const { source, row } of pairs) {
 			if (!row || (!source.text && !source.attachments?.length)) continue;
-			// Same id and same moment: the same message.
-			const apart = Math.abs(+new Date(source.providerTimestamp) - +new Date(row.providerTimestamp));
-			if (!(apart < 10 * 60_000)) continue;
 			if (String(source.type) === 'view_once' || isWhatsAppViewOnceRaw(source.raw)) continue;
 			const sourceRaw: any = source.raw;
 			const raw = sourceRaw?.message
@@ -2450,7 +2475,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 						...sourceRaw,
 						key: {
 							remoteJid: conversation.providerChatId,
-							id: row.providerMessageId,
+							id: source.providerMessageId,
 							fromMe: row.direction === WhatsAppMessageDirection.OUTBOUND,
 							...(isGroupChatId(conversation.providerChatId) && row.senderWaId
 								? { participant: row.senderWaId }
@@ -2494,6 +2519,76 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			row.text = text;
 			wanted.delete(row.providerMessageId);
 		}
+	}
+
+	/**
+	 * A phone's history lists a deleted message under the id of the deletion, not its own, so the
+	 * copy has another id. It is found by its place: the same chat seen from another number of the
+	 * same owner (the two share messages, or are each other's phone), sent within two seconds, and
+	 * not a message this chat already has. Anything but one clear match is left alone.
+	 */
+	private async findDeletedCopiesByTime(
+		conversation: WhatsAppConversation,
+		page: WhatsAppMessage[],
+		deleted: WhatsAppMessage[],
+	) {
+		const found: Array<{ rowId: string; id: string }> = await this.messageRepo.query(
+			`WITH same_chat AS (
+				SELECT m.conversation_id AS id
+				  FROM whatsapp_accounts mine
+				  JOIN whatsapp_accounts other ON other.owner_admin_id = mine.owner_admin_id AND other.id <> mine.id
+				  JOIN whatsapp_messages m ON m.account_id = other.id AND m.provider_message_id = ANY($3)
+				 WHERE mine.id = $1
+				UNION
+				SELECT oc.id
+				  FROM whatsapp_accounts mine
+				  JOIN whatsapp_conversations c ON c.id = $2 AND c.type = 'direct'
+				  JOIN whatsapp_contacts ct ON ct.id = c.contact_id
+				  JOIN whatsapp_accounts other ON other.owner_admin_id = mine.owner_admin_id AND other.id <> mine.id
+				   AND regexp_replace(other.phone_number, '\\D', '', 'g') = regexp_replace(ct.phone_number, '\\D', '', 'g')
+				  JOIN whatsapp_conversations oc ON oc.account_id = other.id AND oc.type = 'direct'
+				  JOIN whatsapp_contacts oct ON oct.id = oc.contact_id
+				   AND regexp_replace(oct.phone_number, '\\D', '', 'g') = regexp_replace(mine.phone_number, '\\D', '', 'g')
+				 WHERE mine.id = $1 AND length(ct.phone_number) > 7 AND length(mine.phone_number) > 7
+			)
+			SELECT w.id AS "rowId", m.id
+			  FROM whatsapp_messages w
+			  JOIN whatsapp_conversations c ON c.id = w.conversation_id
+			  JOIN whatsapp_messages m ON m.conversation_id IN (SELECT id FROM same_chat)
+			   AND m.provider_timestamp BETWEEN w.provider_timestamp - interval '2 seconds' AND w.provider_timestamp + interval '2 seconds'
+			 WHERE w.id = ANY($4::uuid[])
+			   AND m.deleted_at IS NULL
+			   AND (m.direction <> w.direction OR (c.type <> 'direct' AND w.direction = 'inbound'))
+			   AND NOT EXISTS (
+				SELECT 1 FROM whatsapp_messages own
+				 WHERE own.account_id = $1 AND own.provider_message_id = m.provider_message_id
+			   )`,
+			[
+				conversation.accountId,
+				conversation.id,
+				page.filter((row) => !deleted.includes(row)).map((row) => row.providerMessageId),
+				deleted.map((row) => row.id),
+			],
+		);
+		if (!found.length) return [];
+		const sources = await this.messageRepo.find({
+			where: { id: In(found.map((item) => item.id)) },
+			relations: ['attachments'],
+		});
+		// The same message can be held by several of the owner's numbers: one id is one message.
+		const idsOf = new Map<string, Set<string>>();
+		const rowsOf = new Map<string, Set<string>>();
+		const matches: Array<{ source: WhatsAppMessage; row: WhatsAppMessage | undefined }> = [];
+		for (const { rowId, id } of found) {
+			const source = sources.find((item) => item.id === id);
+			if (!source) continue;
+			idsOf.set(rowId, (idsOf.get(rowId) || new Set()).add(source.providerMessageId));
+			rowsOf.set(source.providerMessageId, (rowsOf.get(source.providerMessageId) || new Set()).add(rowId));
+			matches.push({ source, row: deleted.find((item) => item.id === rowId) });
+		}
+		return matches.filter(
+			({ source, row }) => row && idsOf.get(row.id)?.size === 1 && rowsOf.get(source.providerMessageId)?.size === 1,
+		);
 	}
 
 	private clearBootstrapUnlock(accountId: string) {

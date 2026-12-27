@@ -14,13 +14,13 @@ const tombstone = (id: string) => ({
 	deletedAt: null as Date | null,
 });
 
-function fakeSync(stored: any[]) {
+function fakeSync(stored: any[], held: any[] = []) {
 	const inserted: any[] = [];
 	const insert: any = { insert: () => insert, into: () => insert, orIgnore: () => insert, execute: async () => undefined };
 	insert.values = (rows: any[]) => (inserted.push(...rows), insert);
 	const self: any = Object.create(WhatsAppSyncService.prototype);
 	Object.assign(self, {
-		messageRepo: { find: jest.fn(async () => stored), update: jest.fn(), createQueryBuilder: () => insert },
+		messageRepo: { find: jest.fn(async ({ where }: any) => (where.deletedMode ? held : stored)), update: jest.fn(), createQueryBuilder: () => insert },
 		conversationRepo: { update: jest.fn() },
 		requireAccountSnapshot: jest.fn(async () => ({ providerName: 'baileys' })),
 		ensureConversation: jest.fn(async () => ({ id: 'conv-1', lastMessageAt: null })),
@@ -37,6 +37,14 @@ describe('messages deleted before the sync', () => {
 		expect(inserted).toHaveLength(2);
 		expect(inserted[0]).toMatchObject({ providerMessageId: 'A1', text: null, deletedMode: 'everyone', providerTimestamp: at });
 		expect(inserted[1]).toMatchObject({ providerMessageId: 'A2', text: 'hi', deletedMode: 'none' });
+	});
+
+	it('does not show twice a deleted message we hold under its own id', async () => {
+		const { self, inserted } = fakeSync([], [
+			{ id: 'm9', conversationId: 'conv-1', direction: 'inbound', providerTimestamp: new Date(+at + 1000) },
+		]);
+		await self.persistHistoryBatch(ACCOUNT, [tombstone('DELETION-ID')]);
+		expect(inserted).toHaveLength(0);
 	});
 
 	it('marks a message we already have, without touching its text', async () => {
@@ -61,12 +69,16 @@ describe('content of a message deleted before the sync', () => {
 	});
 	const conversation = { id: 'conv-1', accountId: ACCOUNT, providerChatId: '201011112222@c.us' };
 
-	function service(sources: any[], replies: any[] = []) {
+	function service(sources: any[], replies: any[] = [], byTime: any[] = []) {
 		const self: any = Object.create(WhatsAppSyncService.prototype);
 		Object.assign(self, {
 			messageRepo: {
-				query: jest.fn(async () => sources.map((s) => ({ id: s.id }))),
-				find: jest.fn(async ({ where }: any) => (where.quotedProviderMessageId ? replies : sources)),
+				query: jest.fn(async (sql: string) =>
+					/same_chat/.test(sql) ? byTime : sources.filter((s) => s.providerMessageId === 'A1').map((s) => ({ id: s.id })),
+				),
+				find: jest.fn(async ({ where }: any) =>
+					where.quotedProviderMessageId ? replies : sources.filter((s) => where.id.value.includes(s.id)),
+				),
 				update: jest.fn(),
 			},
 			attachmentRepo: { create: (x: any) => x, save: jest.fn(async (x: any) => x) },
@@ -84,6 +96,20 @@ describe('content of a message deleted before the sync', () => {
 		await self.restoreDeletedContent(conversation, [mine]);
 		expect(mine).toMatchObject({ type: 'ptt', deletedMode: 'everyone', attachments: [{ messageId: 'm1', storagePath: 'uploads/a.ogg', downloadStatus: 'downloaded' }] });
 		expect(mine.raw.key).toEqual({ remoteJid: '201011112222@c.us', id: 'A1', fromMe: false });
+	});
+
+	it('comes back when the phone listed it under the id of its deletion', async () => {
+		const copy = { ...row({ id: 'o1', text: 'hey', direction: 'outbound' }), providerMessageId: 'REAL-ID' };
+		const mine: any = row();
+		await service([copy], [], [{ rowId: 'm1', id: 'o1' }]).restoreDeletedContent(conversation, [mine]);
+		expect(mine).toMatchObject({ providerMessageId: 'A1', text: 'hey', deletedMode: 'everyone' });
+	});
+
+	it('guesses nothing when two messages fit', async () => {
+		const copies = ['o1', 'o2'].map((id) => ({ ...row({ id, text: id }), providerMessageId: `REAL-${id}` }));
+		const mine: any = row();
+		await service(copies, [], copies.map((c) => ({ rowId: 'm1', id: c.id }))).restoreDeletedContent(conversation, [mine]);
+		expect(mine.text).toBeNull();
 	});
 
 	it('comes back from a reply that quoted it', async () => {
