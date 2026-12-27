@@ -45,12 +45,11 @@ export class MetaWhatsAppCloudApiService {
 			display_phone_number?: string;
 			verified_name?: string;
 			quality_rating?: string;
-			whatsapp_business_account?: { id?: string; name?: string };
 		};
 		try {
 			phone = await this.request(
 				'GET',
-				`/${input.phoneNumberId}?fields=id,display_phone_number,verified_name,quality_rating,whatsapp_business_account{id,name}`,
+				`/${input.phoneNumberId}?fields=id,display_phone_number,verified_name,quality_rating`,
 				input.accessToken,
 			);
 		} catch (err: any) {
@@ -63,71 +62,50 @@ export class MetaWhatsAppCloudApiService {
 			);
 		}
 
-		const resolvedFromPhone = phone.whatsapp_business_account?.id || null;
-		let configuredWaba = String(input.wabaId || '').trim() || null;
-
-		// Common mistake: Phone Number ID pasted into WABA ID field
-		if (configuredWaba && configuredWaba === String(input.phoneNumberId).trim()) {
-			configuredWaba = null;
+		// Graph has no "WABA" field on a phone number, so the owner is checked from the
+		// other side: the number has to be listed under the WABA the user entered.
+		const { wabaId } = this.requireWabaId(input);
+		let waba: { id?: string; name?: string };
+		let numbers: { data?: { id?: string }[]; paging?: { next?: string } };
+		try {
+			waba = await this.request('GET', `/${wabaId}?fields=id,name`, input.accessToken);
+			numbers = await this.request(
+				'GET',
+				`/${wabaId}/phone_numbers?fields=id&limit=100`,
+				input.accessToken,
+			);
+		} catch (err: any) {
+			throw new BadRequestException(
+				this.explainWhatsAppAccessError(this.errText(err), {
+					phoneNumberId: input.phoneNumberId,
+					wabaId,
+					stage: 'waba',
+				}),
+			);
 		}
-
-		let wabaOk: { id?: string; name?: string } | null = null;
-		const wabaToCheck = configuredWaba || resolvedFromPhone;
-		if (wabaToCheck) {
-			try {
-				wabaOk = await this.request(
-					'GET',
-					`/${wabaToCheck}?fields=id,name`,
-					input.accessToken,
-				);
-			} catch (err) {
-				if (resolvedFromPhone && configuredWaba && configuredWaba !== resolvedFromPhone) {
-					try {
-						wabaOk = await this.request(
-							'GET',
-							`/${resolvedFromPhone}?fields=id,name`,
-							input.accessToken,
-						);
-					} catch (err2: any) {
-						throw new BadRequestException(
-							this.explainWhatsAppAccessError(this.errText(err2), {
-								phoneNumberId: input.phoneNumberId,
-								wabaId: resolvedFromPhone,
-								stage: 'waba',
-							}),
-						);
-					}
-				} else {
-					throw new BadRequestException(
-						this.explainWhatsAppAccessError(this.errText(err), {
-							phoneNumberId: input.phoneNumberId,
-							wabaId: wabaToCheck,
-							stage: 'waba',
-						}),
-					);
-				}
-			}
+		const phoneId = String(phone.id || input.phoneNumberId).trim();
+		const listed = (numbers.data || []).some(n => String(n.id) === phoneId);
+		if (!listed && !numbers.paging?.next) {
+			throw new BadRequestException(
+				`Phone Number ID (${phoneId}) does not belong to WABA ID (${wabaId}). In WhatsApp Manager, open the account that holds this number and copy both IDs from there.`,
+			);
 		}
-
-		const finalWabaId = wabaOk?.id || resolvedFromPhone || configuredWaba || null;
 
 		// Prove the token can list templates on this WABA (catches missing whatsapp_business_management)
-		if (finalWabaId) {
-			try {
-				await this.request(
-					'GET',
-					`/${finalWabaId}/message_templates?limit=1&fields=id,name`,
-					input.accessToken,
-				);
-			} catch (err: any) {
-				throw new BadRequestException(
-					this.explainWhatsAppAccessError(this.errText(err), {
-						phoneNumberId: input.phoneNumberId,
-						wabaId: finalWabaId,
-						stage: 'templates',
-					}),
-				);
-			}
+		try {
+			await this.request(
+				'GET',
+				`/${wabaId}/message_templates?limit=1&fields=id,name`,
+				input.accessToken,
+			);
+		} catch (err: any) {
+			throw new BadRequestException(
+				this.explainWhatsAppAccessError(this.errText(err), {
+					phoneNumberId: input.phoneNumberId,
+					wabaId,
+					stage: 'templates',
+				}),
+			);
 		}
 
 		return {
@@ -135,13 +113,8 @@ export class MetaWhatsAppCloudApiService {
 			displayPhoneNumber: phone.display_phone_number || null,
 			verifiedName: phone.verified_name || null,
 			qualityRating: phone.quality_rating || null,
-			wabaId: finalWabaId,
-			wabaName: wabaOk?.name || phone.whatsapp_business_account?.name || null,
-			wabaAutoResolved:
-				Boolean(resolvedFromPhone) &&
-				(!input.wabaId ||
-					String(input.wabaId).trim() !== finalWabaId ||
-					String(input.wabaId).trim() === String(input.phoneNumberId).trim()),
+			wabaId,
+			wabaName: waba.name || null,
 		};
 	}
 
@@ -188,37 +161,15 @@ export class MetaWhatsAppCloudApiService {
 		);
 	}
 
-	/**
-	 * Ensure we have a real WhatsApp Business Account ID (not Phone Number ID).
-	 * Resolves from the phone number when missing/wrong.
-	 */
-	async resolveWabaId(input: {
-		accessToken: string;
-		phoneNumberId: string;
-		wabaId?: string | null;
-	}): Promise<{ wabaId: string; autoResolved: boolean }> {
-		const phoneId = String(input.phoneNumberId || '').trim();
-		let wabaId = String(input.wabaId || '').trim();
-		if (wabaId && wabaId === phoneId) wabaId = '';
-
-		if (wabaId) {
-			return { wabaId, autoResolved: false };
-		}
-
-		const phone = await this.request<{
-			whatsapp_business_account?: { id?: string };
-		}>(
-			'GET',
-			`/${phoneId}?fields=whatsapp_business_account{id}`,
-			input.accessToken,
-		);
-		const resolved = String(phone.whatsapp_business_account?.id || '').trim();
-		if (!resolved) {
+	/** The WABA ID the user entered; Meta offers no way to look it up from a phone number. */
+	requireWabaId(input: { phoneNumberId?: string | null; wabaId?: string | null }) {
+		const wabaId = String(input.wabaId || '').trim();
+		if (!wabaId || wabaId === String(input.phoneNumberId || '').trim()) {
 			throw new BadRequestException(
-				'Could not resolve WABA ID from Phone Number ID. In Meta Developer → WhatsApp → API Setup, copy the WhatsApp Business Account ID (not Phone Number ID) into WABA ID.',
+				'WABA ID is missing or is the Phone Number ID. In Meta Developer → WhatsApp → API Setup, copy the WhatsApp Business Account ID into WABA ID.',
 			);
 		}
-		return { wabaId: resolved, autoResolved: true };
+		return { wabaId };
 	}
 
 	async listMessageTemplates(accessToken: string, wabaId: string) {

@@ -225,7 +225,7 @@ export class MetaWhatsAppConfigService {
 				wabaId: runtime.config.wabaId,
 			});
 			runtime.config.displayPhoneNumber = result.displayPhoneNumber;
-			if (result.wabaId) runtime.config.wabaId = result.wabaId;
+			runtime.config.wabaId = result.wabaId;
 			runtime.config.connectionStatus = MetaWaConnectionStatus.CONNECTED;
 			runtime.config.lastValidatedAt = new Date();
 			runtime.config.lastError = null;
@@ -234,7 +234,6 @@ export class MetaWhatsAppConfigService {
 				displayPhoneNumber: result.displayPhoneNumber,
 				verifiedName: result.verifiedName,
 				wabaId: result.wabaId,
-				wabaAutoResolved: result.wabaAutoResolved,
 			});
 			return { ok: true, ...result, status: await this.getPublicStatus(userId) };
 		} catch (error) {
@@ -256,28 +255,13 @@ export class MetaWhatsAppConfigService {
 		if (!runtime.config.phoneNumberId) {
 			throw new BadRequestException('Phone Number ID is required');
 		}
-		const resolved = await this.cloudApi.resolveWabaId({
-			accessToken: runtime.secrets.accessToken,
-			phoneNumberId: runtime.config.phoneNumberId,
-			wabaId: runtime.config.wabaId,
-		});
-		if (resolved.autoResolved || runtime.config.wabaId !== resolved.wabaId) {
-			runtime.config.wabaId = resolved.wabaId;
-			await this.configRepo.save(runtime.config);
-		}
-		return resolved.wabaId;
+		return this.cloudApi.requireWabaId(runtime.config).wabaId;
 	}
 
 	async listTemplates(userId: string) {
 		const runtime = await this.requireRuntime(userId);
 		const phoneId = String(runtime.config.phoneNumberId || '').trim();
-		let wabaId = String(runtime.config.wabaId || '').trim();
-
-		// Fix only the obvious mix-up: WABA field equals Phone Number ID (or empty)
-		if (!wabaId || wabaId === phoneId) {
-			if (wabaId === phoneId) runtime.config.wabaId = null;
-			wabaId = await this.ensureWabaId(runtime);
-		}
+		const wabaId = await this.ensureWabaId(runtime);
 
 		try {
 			return await this.cloudApi.listMessageTemplates(
