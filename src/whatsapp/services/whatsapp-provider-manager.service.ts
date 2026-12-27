@@ -57,6 +57,8 @@ export class WhatsAppProviderManagerService
 	private readonly lockTtlSeconds = 45;
 	private readonly lockRenewTimers = new Map<string, NodeJS.Timeout>();
 	private redisUnavailableWarned = false;
+	/** Closed because another server took the account over; their events are ignored. */
+	private readonly yieldedProviders = new WeakSet<WhatsAppProvider>();
 
 	constructor(
 		@InjectRepository(WhatsAppAccount)
@@ -136,6 +138,30 @@ export class WhatsAppProviderManagerService
 			`[WA] connection account=${accountId} event=lock_refused reason=owner_still_renewing`,
 		);
 		return false;
+	}
+
+	/**
+	 * Someone asked for a QR or a code for a number with no linked device yet. A lock on it only
+	 * means another server started a QR nobody scanned (or died holding one), so there is no
+	 * session to protect: this server takes over and the other one yields at its next renewal.
+	 */
+	private async takeOverUnlinkedLock(accountId: string): Promise<boolean> {
+		const account = await this.accountRepo.findOneByOrFail({ id: accountId });
+		const linked =
+			account.status === WhatsAppAccountStatus.CONNECTED ||
+			Boolean(account.phoneNumber && account.lastConnectedAt);
+		if (linked) return false;
+		try {
+			await this.redis.getClient().set(this.lockKey(accountId), this.instanceId, {
+				EX: this.lockTtlSeconds,
+			});
+		} catch {
+			return false;
+		}
+		this.logger.warn(
+			`[WA] connection account=${accountId} event=lock_taken_over reason=never_linked`,
+		);
+		return true;
 	}
 
 	private async releaseLock(accountId: string) {
@@ -230,6 +256,8 @@ export class WhatsAppProviderManagerService
 		this.logger.error(
 			`[WA] connection account=${accountId} event=lock_lost action=yield_socket owner=other_instance`,
 		);
+		// The account's status now belongs to the new owner: closing here must not write "offline".
+		if (provider) this.yieldedProviders.add(provider);
 		await provider?.disconnect().catch(() => undefined);
 	}
 
@@ -355,9 +383,12 @@ export class WhatsAppProviderManagerService
 		options?: { connectionMethod?: 'qr' | 'pairing_code' },
 	) {
 		let locked = await this.acquireLock(accountId);
+		if (!locked && (phoneNumber || options?.connectionMethod)) {
+			locked = await this.takeOverUnlinkedLock(accountId);
+		}
 		if (!locked && !whatsappSessionsEnabled()) {
 			throw new ServiceUnavailableException(
-				'This WhatsApp account is already open on another server.',
+				'This number is already linked and running on the main server. Manage it from the live site.',
 			);
 		}
 		if (!locked) {
@@ -415,7 +446,9 @@ export class WhatsAppProviderManagerService
 			});
 			account.providerCapabilities = capabilitySnapshot;
 		}
-		provider.onEvent(event => this.handleEvent(accountId, event));
+		provider.onEvent(event => {
+			if (!this.yieldedProviders.has(provider)) return this.handleEvent(accountId, event);
+		});
 		this.providers.set(accountId, provider);
 		this.connectStartedAt.set(accountId, Date.now());
 		try {

@@ -358,6 +358,71 @@ describe('WhatsAppProviderManagerService event isolation', () => {
 		expect(notifications.create).not.toHaveBeenCalled();
 	});
 
+	describe('linking a number whose lock another server holds', () => {
+		const previous = process.env.WHATSAPP_SESSIONS_ENABLED;
+		afterEach(() => {
+			if (previous === undefined) delete process.env.WHATSAPP_SESSIONS_ENABLED;
+			else process.env.WHATSAPP_SESSIONS_ENABLED = previous;
+		});
+
+		function lockedElsewhere(account: Record<string, unknown>) {
+			const created = createService();
+			const lock = { value: 'other-server' };
+			created.redisClient.get.mockImplementation(async () => lock.value);
+			created.redisClient.set.mockImplementation(async (_key: string, value: string, options: any) => {
+				if (options?.NX) return null;
+				lock.value = value;
+				return 'OK';
+			});
+			created.accountRepo.findOneByOrFail.mockResolvedValue({ id: 'account-1', ...account } as any);
+			let listener: any;
+			const provider = {
+				name: 'baileys',
+				capabilities: {},
+				onEvent: jest.fn((fn: any) => (listener = fn)),
+				connect: jest.fn().mockResolvedValue(undefined),
+				disconnect: jest.fn(async () => listener({ type: 'connection', status: 'disconnected' })),
+				getState: () => 'qr_pending',
+				getQr: () => 'data:qr',
+				getPairingCode: (): string | null => null,
+			};
+			jest.spyOn(created.service as any, 'createProvider').mockReturnValue(provider);
+			return { ...created, provider, lock };
+		}
+
+		it.each(['true', 'false'])('shows the QR of a number never linked (sessions enabled: %s)', async enabled => {
+			process.env.WHATSAPP_SESSIONS_ENABLED = enabled;
+			const t = lockedElsewhere({ status: 'disconnected', phoneNumber: null, lastConnectedAt: null });
+			const provider = await t.service.connect('account-1', undefined, { connectionMethod: 'qr' });
+			expect(provider.getQr()).toBe('data:qr');
+			expect(t.lock.value).toBe((t.service as any).instanceId);
+			(t.service as any).stopLockRenewal('account-1');
+		});
+
+		it.each([
+			{ status: 'connected', phoneNumber: null, lastConnectedAt: null },
+			{ status: 'disconnected', phoneNumber: '201000000000', lastConnectedAt: new Date() },
+		])('never takes a linked number from the server running it (%o)', async account => {
+			process.env.WHATSAPP_SESSIONS_ENABLED = 'false';
+			const t = lockedElsewhere(account);
+			await expect(
+				t.service.connect('account-1', undefined, { connectionMethod: 'qr' }),
+			).rejects.toThrow(/live site/);
+			expect(t.provider.connect).not.toHaveBeenCalled();
+			expect(t.lock.value).toBe('other-server');
+		});
+
+		it('the server that lost the number closes quietly, without marking it offline', async () => {
+			process.env.WHATSAPP_SESSIONS_ENABLED = 'true';
+			const t = lockedElsewhere({ status: 'disconnected', phoneNumber: null, lastConnectedAt: null });
+			await t.service.connect('account-1', undefined, { connectionMethod: 'qr' });
+			t.accountRepo.update.mockClear();
+			await (t.service as any).yieldToOtherOwner('account-1');
+			expect(t.provider.disconnect).toHaveBeenCalled();
+			expect(t.accountRepo.update).not.toHaveBeenCalled();
+		});
+	});
+
 	describe('WHATSAPP_SESSIONS_ENABLED=false', () => {
 		const previous = process.env.WHATSAPP_SESSIONS_ENABLED;
 		beforeEach(() => {
