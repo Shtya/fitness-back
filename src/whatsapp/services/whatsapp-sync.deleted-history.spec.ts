@@ -53,3 +53,70 @@ describe('messages deleted before the sync', () => {
 		expect(self.emitScopedConversationEvent).toHaveBeenCalledTimes(1);
 	});
 });
+
+describe('content of a message deleted before the sync', () => {
+	const row = (extra: any = {}) => ({
+		id: 'm1', conversationId: 'conv-1', providerMessageId: 'A1', deletedMode: 'everyone', type: 'text', text: null as string | null,
+		direction: 'inbound', senderWaId: null as string | null, providerTimestamp: at, attachments: [] as any[], raw: { timestamp: 1 }, ...extra,
+	});
+	const conversation = { id: 'conv-1', accountId: ACCOUNT, providerChatId: '201011112222@c.us' };
+
+	function service(sources: any[], replies: any[] = []) {
+		const self: any = Object.create(WhatsAppSyncService.prototype);
+		Object.assign(self, {
+			messageRepo: {
+				query: jest.fn(async () => sources.map((s) => ({ id: s.id }))),
+				find: jest.fn(async ({ where }: any) => (where.quotedProviderMessageId ? replies : sources)),
+				update: jest.fn(),
+			},
+			attachmentRepo: { create: (x: any) => x, save: jest.fn(async (x: any) => x) },
+			emitScopedConversationEvent: jest.fn(async () => null),
+			queuePendingAttachmentDownloads: jest.fn(),
+			logger: { log: jest.fn(), debug: jest.fn(), warn: jest.fn() },
+		});
+		return self;
+	}
+
+	it('comes back, with its file, from the other number of the same owner', async () => {
+		const file = { type: 'ptt', mimeType: 'audio/ogg', storagePath: 'uploads/a.ogg', downloadStatus: 'downloaded' };
+		const self = service([{ ...row({ id: 'other', deletedMode: 'none', type: 'ptt', direction: 'outbound' }), attachments: [file], raw: { protocol: 'baileys', key: { id: 'A1', fromMe: true }, message: { audioMessage: {} } } }]);
+		const mine: any = row();
+		await self.restoreDeletedContent(conversation, [mine]);
+		expect(mine).toMatchObject({ type: 'ptt', deletedMode: 'everyone', attachments: [{ messageId: 'm1', storagePath: 'uploads/a.ogg', downloadStatus: 'downloaded' }] });
+		expect(mine.raw.key).toEqual({ remoteJid: '201011112222@c.us', id: 'A1', fromMe: false });
+	});
+
+	it('comes back from a reply that quoted it', async () => {
+		const reply = { id: 'r1', quotedProviderMessageId: 'A1', raw: { message: { extendedTextMessage: { text: 'ok', contextInfo: { quotedMessage: { conversation: 'the words' } } } } } };
+		const mine: any = row();
+		await service([], [reply]).restoreDeletedContent(conversation, [mine]);
+		expect(mine.text).toBe('the words');
+	});
+
+	it('does not bring back view-once content, another message, or one deleted from our chat', async () => {
+		const viewOnce: any = row();
+		await service([{ ...row({ id: 'o' }), type: 'view_once', text: 'x' }]).restoreDeletedContent(conversation, [viewOnce]);
+		expect(viewOnce.text).toBeNull();
+		const later: any = row();
+		await service([{ ...row({ id: 'o', text: 'x' }), providerTimestamp: new Date(+at + 3_600_000) }]).restoreDeletedContent(conversation, [later]);
+		expect(later.text).toBeNull();
+		const self = service([{ ...row({ id: 'o', text: 'x' }) }]);
+		await self.restoreDeletedContent(conversation, [row({ raw: { protocol: 'baileys', message: { conversation: 'x' } } })]);
+		expect(self.messageRepo.query).not.toHaveBeenCalled();
+	});
+
+	it('is kept when the message itself arrives after its deletion', async () => {
+		const self = service([]);
+		const existing = row();
+		Object.assign(self, {
+			requireAccountSnapshot: jest.fn(async () => ({ providerName: 'baileys' })),
+			resolveChatPhoneDigits: jest.fn(async () => null),
+			ensureConversation: jest.fn(async () => conversation),
+			rememberGroupSender: jest.fn(async () => undefined),
+		});
+		self.messageRepo.findOne = jest.fn(async () => existing);
+		const saved = await self.persistMessage(ACCOUNT, { ...tombstone('A1'), deletedMode: undefined, text: 'hello' }, null, false, { emitEvents: false });
+		expect(saved).toMatchObject({ text: 'hello', deletedMode: 'everyone' });
+		expect(self.emitScopedConversationEvent).toHaveBeenCalledTimes(1);
+	});
+});

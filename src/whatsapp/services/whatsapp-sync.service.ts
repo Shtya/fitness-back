@@ -18,7 +18,7 @@ import { randomUUID } from 'crypto';
 import { isUUID } from 'class-validator';
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { In, MoreThan, Repository, SelectQueryBuilder } from 'typeorm';
+import { In, IsNull, MoreThan, Repository, SelectQueryBuilder } from 'typeorm';
 import { NotificationAudience, NotificationType, User } from '../../../entities/global.entity';
 import { NotificationService } from '../../notification/notification.service';
 import {
@@ -459,6 +459,21 @@ function needsLocationHydration(message: WhatsAppMessage | null | undefined) {
 		return false;
 	}
 	return !extractWhatsAppLocation(message);
+}
+
+/**
+ * Deleted on WhatsApp before we got it, so we hold no content. A message deleted from our own chat
+ * is not one: its row keeps the original envelope, and its content must stay gone.
+ */
+function isEmptyDeletedMessage(message: Partial<WhatsAppMessage> | null | undefined) {
+	const raw = (message as any)?.raw;
+	return Boolean(
+		message?.deletedMode === 'everyone' &&
+			!String(message.text || '').trim() &&
+			!message.attachments?.length &&
+			!raw?.message &&
+			raw?.protocol !== 'baileys',
+	);
 }
 
 function persistableMessageRaw(normalized: NormalizedWhatsAppMessage, currentRaw?: any) {
@@ -2236,9 +2251,7 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 
 		const providerIds = incoming.map((item) => item.providerMessageId);
 		const existingIds = new Set<string>();
-		const deletedOnPhone = new Map(
-			incoming.filter((item) => item.deletedMode).map((item) => [item.providerMessageId, item]),
-		);
+		const incomingById = new Map(incoming.map((item) => [item.providerMessageId, item]));
 		for (let index = 0; index < providerIds.length; index += 200) {
 			const slice = providerIds.slice(index, index + 200);
 			const rows = await this.messageRepo.find({
@@ -2247,8 +2260,12 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			});
 			for (const row of rows) {
 				existingIds.add(row.providerMessageId);
-				const deleted = deletedOnPhone.get(row.providerMessageId);
-				if (deleted) await this.markDeletedFromHistory(accountId, row, deleted);
+				const item = incomingById.get(row.providerMessageId);
+				if (item?.deletedMode) await this.markDeletedFromHistory(accountId, row, item);
+				if (row.deletedMode === 'everyone' && (item?.text || item?.attachments?.length)) {
+					// Its content came after the deletion did.
+					await this.persistMessage(accountId, item, null, false, { emitEvents: false }).catch(() => null);
+				}
 			}
 		}
 
@@ -2394,6 +2411,89 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 			{ messageId: row.id, changes },
 			accountId,
 		);
+	}
+
+	/**
+	 * The phone erases what a deleted message said, but a copy may be here: the same message in
+	 * another number of the same owner (the other side of the chat, or a shared group), or the
+	 * text inside a reply that quoted it. View-once content is never brought back.
+	 */
+	private async restoreDeletedContent(conversation: WhatsAppConversation, rows: WhatsAppMessage[]) {
+		const wanted = new Map(
+			rows.filter((row) => isEmptyDeletedMessage(row)).map((row) => [row.providerMessageId, row]),
+		);
+		if (!wanted.size) return;
+		const copies: Array<{ id: string }> = await this.messageRepo.query(
+			`SELECT m.id
+			   FROM whatsapp_accounts mine
+			   JOIN whatsapp_accounts other ON other.owner_admin_id = mine.owner_admin_id AND other.id <> mine.id
+			   JOIN whatsapp_messages m ON m.account_id = other.id
+			  WHERE mine.id = $1 AND m.deleted_at IS NULL AND m.provider_message_id = ANY($2)`,
+			[conversation.accountId, [...wanted.keys()]],
+		);
+		const sources = copies.length
+			? await this.messageRepo.find({
+					where: { id: In(copies.map((copy) => copy.id)) },
+					relations: ['attachments'],
+				})
+			: [];
+		for (const source of sources) {
+			const row = wanted.get(source.providerMessageId);
+			if (!row || (!source.text && !source.attachments?.length)) continue;
+			// Same id and same moment: the same message.
+			const apart = Math.abs(+new Date(source.providerTimestamp) - +new Date(row.providerTimestamp));
+			if (!(apart < 10 * 60_000)) continue;
+			if (String(source.type) === 'view_once' || isWhatsAppViewOnceRaw(source.raw)) continue;
+			const sourceRaw: any = source.raw;
+			const raw = sourceRaw?.message
+				? {
+						...sourceRaw,
+						key: {
+							remoteJid: conversation.providerChatId,
+							id: row.providerMessageId,
+							fromMe: row.direction === WhatsAppMessageDirection.OUTBOUND,
+							...(isGroupChatId(conversation.providerChatId) && row.senderWaId
+								? { participant: row.senderWaId }
+								: {}),
+						},
+					}
+				: row.raw;
+			const changes = { type: source.type, text: source.text, raw };
+			// Two people opening the chat at once must not add the file twice.
+			const claimed = await this.messageRepo.update({ id: row.id, type: row.type, text: IsNull() }, changes as any);
+			if (claimed?.affected === 0) continue;
+			Object.assign(row, changes);
+			if (source.attachments?.length) {
+				row.attachments = (await this.attachmentRepo.save(
+					source.attachments.map((item) =>
+						this.attachmentRepo.create({
+							messageId: row.id,
+							type: item.type,
+							mimeType: item.mimeType,
+							fileName: item.fileName,
+							fileSizeBytes: item.fileSizeBytes,
+							providerMediaId: item.providerMediaId,
+							storagePath: item.storagePath,
+							downloadStatus: item.storagePath ? item.downloadStatus : 'pending',
+						} as any),
+					) as any,
+				)) as any;
+			}
+			wanted.delete(row.providerMessageId);
+		}
+		if (!wanted.size) return;
+		const replies = await this.messageRepo.find({
+			where: { conversationId: conversation.id, quotedProviderMessageId: In([...wanted.keys()]) },
+			select: ['id', 'quotedProviderMessageId', 'raw'],
+		});
+		for (const reply of replies) {
+			const row = wanted.get(String(reply.quotedProviderMessageId));
+			const text = quotedTextFromRaw(reply.raw);
+			if (!row || !text) continue;
+			await this.messageRepo.update(row.id, { text });
+			row.text = text;
+			wanted.delete(row.providerMessageId);
+		}
 	}
 
 	private clearBootstrapUnlock(accountId: string) {
@@ -3558,6 +3658,19 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				text: null,
 				status: normalized.fromMe ? WhatsAppMessageStatus.SENT : WhatsAppMessageStatus.DELIVERED,
 			});
+		}
+		if (existing && isEmptyDeletedMessage(existing) && (normalized.text || normalized.attachments?.length)) {
+			// The deletion was stored first and the message itself arrived now: keep what it said.
+			if (await this.repairUnsupportedRow(existing, normalized)) {
+				await this.emitScopedConversationEvent(
+					existing.conversationId,
+					'message_updated',
+					{ messageId: existing.id, changes: { type: existing.type, text: existing.text, attachments: existing.attachments } },
+					accountId,
+				);
+				this.queuePendingAttachmentDownloads([existing], accountId);
+			}
+			return existing;
 		}
 		if (existing && normalized.deletedMode) {
 			await this.markDeletedFromHistory(accountId, existing, normalized);
@@ -5928,6 +6041,9 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 				const reread = rereadUnsupportedRaw(message.raw);
 				if (reread) await this.repairUnsupportedRow(message, reread).catch(() => undefined);
 			}
+			await this.restoreDeletedContent(conversation, rows).catch((error) =>
+				this.logger.warn(`[WA] looking for deleted content failed: ${error?.message || error}`),
+			);
 			for (const message of rows) {
 				const duration = readVoiceDurationFromRaw(message.raw);
 				if (!(Number.isFinite(duration) && duration > 0)) continue;
@@ -7110,10 +7226,10 @@ export class WhatsAppSyncService implements OnModuleInit, OnModuleDestroy {
 		return { conversation, message, provider };
 	}
 
-	/** Replace a row saved as "not supported" with a copy we can read now. True when it changed. */
+	/** Replace a row saved as "not supported", or deleted before we got it, with a copy we can read now. True when it changed. */
 	private async repairUnsupportedRow(existing: WhatsAppMessage, normalized: NormalizedWhatsAppMessage) {
 		if (
-			String(existing.type || '').toLowerCase() !== 'unsupported' ||
+			(String(existing.type || '').toLowerCase() !== 'unsupported' && !isEmptyDeletedMessage(existing)) ||
 			String(normalized.type || '').toLowerCase() === 'unsupported' ||
 			!hasChatVisibleContent(normalized)
 		) {
