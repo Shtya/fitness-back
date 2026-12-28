@@ -233,32 +233,22 @@ export class MetaWhatsAppController {
 		return this.conversations.messages(this.uid(req), id, limit ? Number(limit) : 100, before);
 	}
 
+	/** Clears the unread count here only. The customer sees the blue ticks once we answer (see MessagingService). */
 	@Post('conversations/:id/read')
 	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
-	async markRead(@Req() req: any, @Param('id') id: string) {
-		const userId = this.uid(req);
-		const result = await this.conversations.markRead(userId, id);
-		if (result.lastInboundWamid) {
-			try {
-				const runtime = await this.config.requireRuntime(userId, { requireEnabled: true });
-				await this.cloudApi.markAsRead(
-					runtime.secrets.accessToken,
-					runtime.config.phoneNumberId!,
-					result.lastInboundWamid,
-				);
-			} catch {
-				/* local unread cleared even if Meta read receipt fails */
-			}
-		}
-		return result.conversation;
+	markRead(@Req() req: any, @Param('id') id: string) {
+		return this.conversations.markRead(this.uid(req), id);
 	}
 
-	/** Shows "typing…" on the customer's phone until we reply, or for 25 seconds. */
+	/**
+	 * Shows "typing…" on the customer's phone until we reply, or for 25 seconds. Meta marks their
+	 * message as read with it, so it is only shown when their last message was already answered.
+	 */
 	@Post('conversations/:id/typing')
 	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
 	async typing(@Req() req: any, @Param('id') id: string) {
 		const userId = this.uid(req);
-		const wamid = await this.conversations.lastInboundWamid(userId, id);
+		const wamid = await this.conversations.answeredInboundWamid(userId, id);
 		if (!wamid) return { shown: false };
 		const runtime = await this.config.requireRuntime(userId, { requireEnabled: true });
 		await this.cloudApi.showTyping(runtime.secrets.accessToken, runtime.config.phoneNumberId!, wamid);

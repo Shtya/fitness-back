@@ -222,6 +222,7 @@ export class MetaWhatsAppMessagingService {
 				conversationId: conversation.id,
 				wamid: sent.wamid,
 			});
+			this.showAsRead(runtime, conversation.id);
 			return this.conversations.serializeMessage(message);
 		} catch (error) {
 			await this.failMessage(message, error);
@@ -293,6 +294,7 @@ export class MetaWhatsAppMessagingService {
 				templateName,
 				wamid: sent.wamid,
 			});
+			this.showAsRead(runtime, conversation.id);
 			return this.conversations.serializeMessage(message);
 		} catch (error) {
 			await this.failMessage(message, error);
@@ -425,10 +427,22 @@ export class MetaWhatsAppMessagingService {
 				messageType,
 				wamid: sent.wamid,
 			});
+			this.showAsRead(runtime, conversation.id);
 			return this.conversations.serializeMessage(message);
 		} catch (error) {
 			await this.failMessage(message, error);
 		}
+	}
+
+	/** An answer is what turns the customer's ticks blue. The message is out, so a failure here changes nothing. */
+	private showAsRead(
+		runtime: Awaited<ReturnType<MetaWhatsAppConfigService['requireRuntime']>>,
+		conversationId: string,
+	) {
+		void this.conversations
+			.lastInboundWamid(conversationId)
+			.then(wamid => wamid && this.cloudApi.markAsRead(runtime.secrets.accessToken, runtime.config.phoneNumberId!, wamid))
+			.catch(() => undefined);
 	}
 
 	private assertFreeformAllowed(lastInboundAt: Date | null | undefined) {

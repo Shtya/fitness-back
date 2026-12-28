@@ -1,9 +1,10 @@
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Not, Repository } from 'typeorm';
 import { FitnessLead } from '../../fitness-leads/entities/fitness-leads.entity';
 import {
 	MetaWaMessageDirection,
+	MetaWaMessageStatus,
 	MetaWhatsAppConversation,
 	MetaWhatsAppMessage,
 } from '../entities/meta-whatsapp.entity';
@@ -357,23 +358,21 @@ export class MetaWhatsAppConversationsService {
 		c.unreadCount = 0;
 		await this.conversationRepo.save(c);
 		await this.syncLastInboundAt(c);
-
-		const lastInbound = await this.messageRepo.findOne({
-			where: {
-				conversationId,
-				direction: MetaWaMessageDirection.INBOUND,
-			},
-			order: { createdAt: 'DESC' },
-		});
-
-		return {
-			conversation: await this.toConversationDto(c),
-			lastInboundWamid: lastInbound?.wamid || null,
-		};
+		return this.toConversationDto(c);
 	}
 
-	async lastInboundWamid(userId: string, conversationId: string) {
+	/** The customer's last message, or null while it still waits for our answer. */
+	async answeredInboundWamid(userId: string, conversationId: string) {
 		await this.findEntity(conversationId, await this.ownerConfigId(userId));
+		const newest = await this.messageRepo.findOne({
+			where: { conversationId, status: Not(MetaWaMessageStatus.FAILED) },
+			order: { createdAt: 'DESC' },
+		});
+		if (newest?.direction !== MetaWaMessageDirection.OUTBOUND) return null;
+		return this.lastInboundWamid(conversationId);
+	}
+
+	async lastInboundWamid(conversationId: string) {
 		const last = await this.messageRepo.findOne({
 			where: { conversationId, direction: MetaWaMessageDirection.INBOUND },
 			order: { createdAt: 'DESC' },
