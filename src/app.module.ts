@@ -58,6 +58,7 @@ import { BodyMeasurementModule } from './body-measurement/body-measurement.modul
 import { FacebookEngagementModule } from './facebook-engagement/facebook-engagement.module';
 import { SiteInspectorModule } from './site-inspector/site-inspector.module';
 import { MarketingModule } from './marketing/marketing.module';
+import { ContentStudioModule } from './content-studio/content-studio.module';
 import { SmartDocumentModule } from './smart-document/smart-document.module';
 
 @Module({
@@ -131,6 +132,7 @@ import { SmartDocumentModule } from './smart-document/smart-document.module';
 		FacebookEngagementModule,
 		SiteInspectorModule,
 		MarketingModule,
+		ContentStudioModule,
 		SmartDocumentModule,
 	],
 	controllers: [AppController],

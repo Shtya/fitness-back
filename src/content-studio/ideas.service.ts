@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { z } from 'zod';
 import { Actor, CsStore, Row } from './cs.store';
-import { fail, maybe, parse, text } from './cs.errors';
+import { day, fail, maybe, parse, text } from './cs.errors';
 import { plain, SIMILAR, similarity } from './cs.arabic';
 import { FlowService, STAGES } from './flow.service';
 import { ClaudeProvider, data } from './providers/ai.provider';
@@ -10,7 +10,7 @@ import { CATEGORIES } from './script.logic';
 import { SettingsService } from './settings.service';
 
 const category = z.enum(['deen', 'olive_quran', 'olive_oil']);
-const Fields = z.object({ title: text(200), description: maybe(2000), category: category.optional(), seriesId: z.string().uuid().nullish(), episodeNo: z.number().int().min(1).max(365).nullish(), priority: z.number().int().min(1).max(3).optional(), tags: z.array(z.string().trim().min(1).max(40)).max(12).optional(), occasion: maybe(80), notes: maybe(4000), sourceHint: maybe(500) });
+const Fields = z.object({ title: text(200), description: maybe(2000), category: category.optional(), seriesId: z.string().uuid().nullish(), episodeNo: z.number().int().min(1).max(365).nullish(), priority: z.number().int().min(1).max(3).optional(), tags: z.array(z.string().trim().min(1).max(40)).max(12).optional(), occasion: maybe(80), notes: maybe(4000), sourceHint: maybe(500), plannedOn: day.nullish() });
 const code = () => Array.from(randomBytes(6), b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
 
 /** A first guess from the words; the owner can change it any time. */
@@ -50,7 +50,7 @@ export class IdeasService {
 	}
 
 	private row(f: any): Row {
-		return { title: f.title, description: f.description, category: f.category, series_id: f.seriesId, episode_no: f.episodeNo, priority: f.priority, tags: f.tags, occasion: f.occasion, notes: f.notes, source_hint: f.sourceHint };
+		return { title: f.title, description: f.description, category: f.category, series_id: f.seriesId, episode_no: f.episodeNo, priority: f.priority, tags: f.tags, occasion: f.occasion, notes: f.notes, source_hint: f.sourceHint, planned_on: f.plannedOn };
 	}
 	insert(actor: Actor, fields: Row) {
 		return this.store.insert('cs_ideas', { ...fields, category: fields.category || guessCategory(fields.title), ref_code: code(), created_by: actor.name });
@@ -83,7 +83,7 @@ export class IdeasService {
 		const old = await this.store.get('cs_ideas', id);
 		const sent = body as any;
 		// Only what was sent changes: a missing optional box is not an order to clear it.
-		const patch = Object.fromEntries(Object.entries({ title: 'title', description: 'description', category: 'category', seriesId: 'series_id', episodeNo: 'episode_no', priority: 'priority', tags: 'tags', occasion: 'occasion', notes: 'notes', sourceHint: 'source_hint' }).filter(([k]) => k in (sent || {})).map(([k, col]) => [col, (f as any)[k] ?? null]));
+		const patch = Object.fromEntries(Object.entries({ title: 'title', description: 'description', category: 'category', seriesId: 'series_id', episodeNo: 'episode_no', priority: 'priority', tags: 'tags', occasion: 'occasion', notes: 'notes', sourceHint: 'source_hint', plannedOn: 'planned_on' }).filter(([k]) => k in (sent || {})).map(([k, col]) => [col, (f as any)[k] ?? null]));
 		if (!Object.keys(patch).length) return old;
 		const idea = await this.store.update('cs_ideas', { id }, patch).catch((e: any) => /cs_ideas_episode/.test(e?.message) ? fail('episode_taken', 'رقم الحلقة ده متاخد في السلسلة.') : Promise.reject(e));
 		await this.store.audit(actor, 'idea.update', id, { fields: Object.keys(patch) });

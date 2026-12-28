@@ -28,7 +28,9 @@ export type Scene = { id: string; role: string; say: string; show: string; sourc
 export type Content = { hooks: string[]; hook: number; scenes: Scene[]; captions: Record<Platform, string>; hashtags: string[] };
 export type Issue = { code: string; level: 'block' | 'warn'; message: string; scene?: string };
 
-const sha = (v: any) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
+/** Keys in a fixed order: Postgres hands jsonb back with its own order, and that is not a change. */
+const sorted = (v: any): any => (Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sorted(v[k])])) : v);
+const sha = (v: any) => createHash('sha256').update(JSON.stringify(sorted(v))).digest('hex');
 export const sourceLabel = (s: Row) => (s.kind === 'ayah' ? s.title : s.kind === 'hadith' ? `${s.reference}، ${s.grade}` : [s.title, s.kind === 'book' ? s.reference : ''].filter(Boolean).join('، '));
 
 export function normalize(input: z.infer<typeof ContentInput>, sources: Row[]): Content {
@@ -82,16 +84,21 @@ const PRESSURE = re('(?:انشرها?|شارك(?:ها)?|ابعتها?|اكتب �
 const GUARANTEE = re('(?:زيتنا|منتجنا|براندنا).{0,80}(?:مبارك|سنه|القران|مذكور|النبي)');
 const PROPHETIC = re('(?:قال (?:رسول الله|النبي|الرسول)|عن النبي|في الحديث|حديث شريف|النبي (?:صلي الله عليه وسلم )?قال)');
 
+/** Questions that ask for a ruling are for scholars, not for a video. */
+export const needsScholar = (t: string) => FATWA.test(plain(t)) || re('(?:ينفع اصلي|صلاتي|صيامي|كفاره|طلاق|ميراث|زكاه|فديه|ربا)').test(plain(t));
+
 function strayQuran(raw: string, c: { ayahs: Row[]; quran: QuranService }, voiced: boolean) {
 	let left = raw;
 	if (!voiced) for (const a of c.ayahs) if (a.body) left = left.split(a.body).join(' ');
 	if (/[﴿﴾]/.test(left)) return true;
 	if (c.quran.quotes(left).length) return true;
-	// Three words in a row from a verse this idea is about are already a recitation.
+	// Three words in a row (or a whole two-word verse) from a verse this idea is about are already a recitation.
 	const w = words(left);
 	return c.ayahs.some(a => {
 		const v = words(c.quran.simple(a.surah, a.ayah_from, a.ayah_to || a.ayah_from));
-		for (let i = 0; i + 3 <= v.length; i++) { const run = v.slice(i, i + 3).join(' '); for (let k = 0; k + 3 <= w.length; k++) if (w.slice(k, k + 3).join(' ') === run) return true; }
+		const size = Math.min(3, v.length);
+		if (size < 2) return false;
+		for (let i = 0; i + size <= v.length; i++) { const run = v.slice(i, i + size).join(' '); for (let k = 0; k + size <= w.length; k++) if (w.slice(k, k + size).join(' ') === run) return true; }
 		return false;
 	});
 }

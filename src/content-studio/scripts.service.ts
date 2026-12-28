@@ -54,8 +54,8 @@ export class ScriptsService {
 	}
 
 	private async save(actor: Actor, f: Facts, content: Content, meta: Row) {
-		await this.assertOpen(f.idea.id);
 		if (f.version && contentHash(f.content!, f.sources) === contentHash(content, f.sources)) return f.version;
+		await this.assertOpen(f.idea.id);
 		const version = await this.store.locked(`script:${f.idea.id}`, async sql => {
 			const [{ no }] = await sql('SELECT COALESCE(MAX(no), 0)::int + 1 AS no FROM cs_script_versions WHERE idea_id = $1', [f.idea.id]);
 			const [row] = await sql(`INSERT INTO cs_script_versions (idea_id, no, content, spoken_hash, content_hash, origin, action, model, demo, created_by) VALUES ($1,$2,$3::jsonb,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, [f.idea.id, no, content, audioHash(content), contentHash(content, f.sources), meta.origin, meta.action || null, meta.model || null, Boolean(meta.demo), actor.name]);

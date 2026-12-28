@@ -37,6 +37,8 @@ export class JobsService implements OnApplicationBootstrap, OnApplicationShutdow
 	async cancel(actor: Actor, id: string) {
 		const row = await this.store.sql(`UPDATE cs_jobs SET status = 'cancelled', message = 'اتوقفت بإيدك', updated_at = now() WHERE id = $1 AND status IN ('queued','running') AND kind <> 'publish' RETURNING *`, [id]);
 		if (!row.length) fail('not_running', 'المهمة دي خلصت أو ماينفعش تتوقف دلوقتي.');
+		if (row[0].kind === 'render') await this.store.update('cs_videos', { id: row[0].ref_id, status: ['queued', 'rendering'] }, { status: 'draft' });
+		if (row[0].idea_id) await this.flow.settle(row[0].idea_id);
 		await this.store.audit(actor, 'job.cancel', id, { kind: row[0].kind });
 		return row[0];
 	}
@@ -58,7 +60,13 @@ export class JobsService implements OnApplicationBootstrap, OnApplicationShutdow
 		const stopped = await this.settings.emergency();
 		const kinds = [...this.handlers].filter(([, h]) => !stopped || h.always).map(([k]) => k);
 		// A worker that died mid-way leaves a stale heartbeat. An interrupted publish is resolved by its own handler, never blindly repeated.
-		await this.store.sql(`UPDATE cs_jobs SET status = 'queued', message = 'اتوقفت في النص وهتكمل', updated_at = now() WHERE status = 'running' AND heartbeat_at < now() - ${STALE}`);
+		await this.store.sql(`UPDATE cs_jobs SET status = 'queued', message = 'اتوقفت في النص وهتكمل', updated_at = now() WHERE status = 'running' AND heartbeat_at < now() - ${STALE} AND attempts < max_attempts`);
+		// A task that keeps taking the server down with it is not tried forever.
+		for (const dead of await this.store.sql(`UPDATE cs_jobs SET status = 'failed', error = 'السيرفر وقف أكتر من مرة وهو بينفذها.', updated_at = now() WHERE status = 'running' AND heartbeat_at < now() - ${STALE} RETURNING *`)) {
+			if (dead.kind === 'render') await this.store.update('cs_videos', { id: dead.ref_id, status: ['queued', 'rendering'] }, { status: 'draft' });
+			if (dead.kind === 'publish') await this.store.update('cs_posts', { id: dead.ref_id, status: 'sending' }, { status: 'unknown', error: 'السيرفر وقف وقت الإرسال. شوف حسابك: البوست نزل ولا لأ؟' });
+			if (dead.idea_id) await this.flow.failIdea(dead.idea_id, { step: this.handlers.get(dead.kind)?.label || dead.kind, reason: dead.error, jobId: dead.id });
+		}
 		return (await this.store.sql(
 			`UPDATE cs_jobs SET status = 'running', attempts = attempts + 1, heartbeat_at = now(), error = NULL, updated_at = now()
 			 WHERE id = (SELECT id FROM cs_jobs WHERE status = 'queued' AND run_after <= now() AND kind IN (SELECT jsonb_array_elements_text($1::jsonb)) ORDER BY run_after FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`, [kinds],
@@ -83,6 +91,7 @@ export class JobsService implements OnApplicationBootstrap, OnApplicationShutdow
 		};
 		try {
 			await handler.run(job, ctx);
+			if (stopped) throw new Error('stopped');
 			await this.store.update('cs_jobs', { id: job.id, status: 'running' }, { status: 'done', progress: 100, message: 'خلصت' });
 		} catch (error: any) {
 			const paused = error?.getResponse?.()?.code === 'emergency' || (stopped && (await this.settings.emergency()));

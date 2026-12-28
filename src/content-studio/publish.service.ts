@@ -26,6 +26,8 @@ export class PublishService implements OnModuleInit {
 		this.jobs.register('pullback', { label: 'سحب بوست من Buffer', always: true, run: job => this.pullBack(job) });
 	}
 
+	async channels() { return { live: this.provider.health().live, ...(await this.provider.channels()) }; }
+
 	/** Everything the final check needs: links, captions, and what must be done by hand. */
 	async prepare(ideaId: string) {
 		const f = await this.flow.facts(ideaId);

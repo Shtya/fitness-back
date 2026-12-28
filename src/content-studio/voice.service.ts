@@ -87,7 +87,7 @@ export class VoiceService implements OnModuleInit {
 			if (!hit || !this.files.exists(hit.file)) {
 				const r = await this.provider.speak({ text: spoken, voiceId: audio.voice.voiceId, model: audio.voice.model, settings: audio.voice, ideaId: audio.idea_id });
 				const file = await this.files.save('voice', r.ext, r.audio);
-				hit = await this.store.upsert('cs_voice_cache', { hash, file, duration_ms: (await probe(this.files.path(file))).durationMs, chars: spoken.length, alignment: r.alignment as any, demo: r.demo }, ['hash']).catch(() => null) || { file, duration_ms: (await probe(this.files.path(file))).durationMs, alignment: r.alignment, demo: r.demo };
+				hit = await this.store.upsert('cs_voice_cache', { hash, file, duration_ms: (await probe(this.files.path(file))).durationMs, chars: spoken.length, alignment: r.alignment as any, demo: r.demo }, ['hash']);
 			}
 			segments[i] = { sceneId: s.sceneId, text: s.text, hash, file: hit.file, durationMs: hit.duration_ms, words: align(s.text, parts, hit.alignment, hit.duration_ms / 1000), demo: hit.demo, status: 'ready' };
 			await this.store.update('cs_audio', { id: audio.id }, { segments });

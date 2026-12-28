@@ -48,10 +48,11 @@ export class QuranService {
 	quotes(text: string, min = 4): { text: string; surah: number; ayah: number }[] {
 		if (!this.shingles) {
 			this.shingles = new Map();
-			for (const s of this.read('quran-simple-clean.xml')) s.ayahs.forEach((body, i) => {
-				const w = words(body);
-				for (let k = 0; k + 4 <= w.length; k++) { const key = w.slice(k, k + 4).join(' '); if (!this.shingles.has(key)) this.shingles.set(key, [s.number, i + 1]); }
-			});
+			for (const s of this.read('quran-simple-clean.xml')) {
+				// The surah as one run of words, so several short verses in a row are recognised too.
+				const w = s.ayahs.flatMap((body, i) => words(body).map(word => ({ word, ayah: i + 1 })));
+				for (let k = 0; k + 4 <= w.length; k++) { const key = w.slice(k, k + 4).map(x => x.word).join(' '); if (!this.shingles.has(key)) this.shingles.set(key, [s.number, w[k].ayah]); }
+			}
 		}
 		const w = words(text);
 		const out: { text: string; surah: number; ayah: number }[] = [];
