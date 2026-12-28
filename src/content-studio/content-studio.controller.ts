@@ -5,7 +5,7 @@ import { mkdirSync } from 'fs';
 import { unlink } from 'fs/promises';
 import { diskStorage } from 'multer';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { extname, join } from 'path';
 import { UserRole } from '../../entities/global.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guard/jwt-auth.guard';
@@ -18,6 +18,7 @@ import { IdeasService } from './ideas.service';
 import { JobsService } from './jobs.service';
 import { LaunchService } from './launch.service';
 import { MediaService } from './media.service';
+import { OwnService } from './own.service';
 import { PipelineService } from './pipeline.service';
 import { ElevenLabsProvider } from './providers/voice.provider';
 import { ProviderError } from './providers/types';
@@ -64,7 +65,7 @@ const png = (res: any, body: Buffer) => res.setHeader('Content-Type', 'image/png
 export class ContentStudioController {
 	constructor(
 		private readonly store: CsStore, private readonly studio: StudioService, private readonly ideas: IdeasService, private readonly sources: SourcesService, private readonly quran: QuranService, private readonly scripts: ScriptsService, private readonly settings: SettingsService,
-		private readonly voice: VoiceService, private readonly voices: ElevenLabsProvider, private readonly media: MediaService, private readonly video: VideoService, private readonly publish: PublishService, private readonly jobs: JobsService, private readonly growth: GrowthService, private readonly launch: LaunchService, private readonly backup: BackupService, private readonly flow: PipelineService,
+		private readonly voice: VoiceService, private readonly voices: ElevenLabsProvider, private readonly media: MediaService, private readonly video: VideoService, private readonly publish: PublishService, private readonly jobs: JobsService, private readonly growth: GrowthService, private readonly launch: LaunchService, private readonly backup: BackupService, private readonly flow: PipelineService, private readonly own: OwnService,
 	) {}
 
 	/* Home */
@@ -91,6 +92,11 @@ export class ContentStudioController {
 	@Post('ideas/:id/run') @HttpCode(200) run(@Req() r: any, @id() i: string) { return this.flow.run(actor(r), i); }
 	@Post('ideas/:id/go') @HttpCode(200) go(@Req() r: any, @id() i: string, @Body() b: any) { return this.flow.approve(actor(r), i, b); }
 	@Get('ideas/:id/log') log(@id() i: string) { return this.flow.log(i); }
+
+	/* The owner's own text or finished video, without any AI */
+	@Post('own/text') ownText(@Req() r: any, @Body() b: any) { return this.own.text(actor(r), b); }
+	@Post('own/video') @UseInterceptors(upload(300)) ownVideo(@Req() r: any, @UploadedFile() f: any, @Body() b: any) { return using(f, x => this.own.video(actor(r), x, b)); }
+	@Post('ideas/:id/own/video') @HttpCode(200) @UseInterceptors(upload(300)) replaceVideo(@Req() r: any, @id() i: string, @UploadedFile() f: any, @Body() b: any) { return using(f, x => this.own.replace(actor(r), i, x, b)); }
 
 	/* Sources */
 	@Get('quran/surahs') surahs() { return this.quran.list(); }
@@ -121,7 +127,7 @@ export class ContentStudioController {
 	@Post('ideas/:id/voice/estimate') @HttpCode(200) estimate(@id() i: string, @Body() b: any) { return this.voice.estimate(i, b); }
 	@Post('ideas/:id/voice') speak(@Req() r: any, @id() i: string, @Body() b: any) { return this.voice.generate(actor(r), i, b); }
 	@Post('ideas/:id/voice/none') @HttpCode(200) async silent(@Req() r: any, @id() i: string) { const v = await this.voice.silent(actor(r), i); await this.flow.next(i); return v; }
-	@Post('ideas/:id/voice/upload') @UseInterceptors(upload(40)) async uploadVoice(@Req() r: any, @id() i: string, @UploadedFile() f: any, @Body('sceneId') scene?: string) { const v = await using(f, x => this.voice.upload(actor(r), i, x, scene || undefined)); await this.flow.next(i); return v; }
+	@Post('ideas/:id/voice/upload') @UseInterceptors(upload(40)) async uploadVoice(@Req() r: any, @id() i: string, @UploadedFile() f: any, @Body('sceneId') scene?: string, @Body('ai') ai?: string) { const v = await using(f, x => this.voice.upload(actor(r), i, x, scene || undefined, ai === 'true')); await this.flow.next(i); return v; }
 	@Post('ideas/:id/voice/:scene/redo') @HttpCode(200) redo(@Req() r: any, @id() i: string, @Param('scene') s: string) { return this.voice.redo(actor(r), i, s); }
 	@Get('ideas/:id/voice/:scene') async sound(@id() i: string, @Param('scene') s: string, @Res() res: any) { send(res, await this.voice.sound(i, s)); }
 
@@ -144,13 +150,16 @@ export class ContentStudioController {
 	@Post('ideas/:id/video/approve') @HttpCode(200) approveVideo(@Req() r: any, @id() i: string, @Body() b: any) { return this.video.approve(actor(r), i, b); }
 	@Post('ideas/:id/video/unapprove') @HttpCode(200) unapproveVideo(@Req() r: any, @id() i: string) { return this.scripts.unapprove(actor(r), i, 'video'); }
 	@Get('ideas/:id/video/still/:scene') async still(@id() i: string, @Param('scene') s: string, @Res() res: any) { png(res, await this.video.still(i, s)); }
-	@Get('ideas/:id/video/:kind') async videoFile(@id() i: string, @Param('kind') k: string, @Query('download') d: string, @Res() res: any) { const kind = k === 'preview' || k === 'cover' ? k : 'file'; send(res, await this.video.file(i, kind), d ? `video-${i.slice(0, 8)}.${kind === 'cover' ? 'jpg' : 'mp4'}` : undefined); }
+	@Get('ideas/:id/video/:kind') async videoFile(@id() i: string, @Param('kind') k: string, @Query('download') d: string, @Res() res: any) { const kind = k === 'preview' || k === 'cover' ? k : 'file'; const path = await this.video.file(i, kind); send(res, path, d ? `video-${i.slice(0, 8)}${extname(path)}` : undefined); }
 	@Get('ideas/:id/slides') slides(@id() i: string) { return this.video.slides(i); }
 	@Get('ideas/:id/slides/:index') async slide(@id() i: string, @Param('index') n: string, @Query('single') one: string, @Res() res: any) { png(res, await this.video.slide(i, Number(n) || 0, one === '1')); }
 
 	/* Publishing */
 	@Get('ideas/:id/publish') prepare(@id() i: string) { return this.publish.prepare(i); }
 	@Post('ideas/:id/publish') @HttpCode(200) schedule(@Req() r: any, @id() i: string, @Body() b: any) { return this.publish.schedule(actor(r), i, b); }
+	@Post('ideas/:id/queue') @HttpCode(200) enqueue(@Req() r: any, @id() i: string, @Body() b: any) { return this.publish.enqueue(actor(r), i, b); }
+	@Get('queue') queue() { return this.publish.queue(); }
+	@Post('queue/order') @HttpCode(200) order(@Req() r: any, @Body() b: any) { return this.publish.reorder(actor(r), b); }
 	@Get('channels') async channels() { return (await this.publish.channels()); }
 	@Patch('posts/:id') movePost(@Req() r: any, @id() i: string, @Body() b: any) { return this.publish.move(actor(r), i, b); }
 	@Delete('posts/:id') cancelPost(@Req() r: any, @id() i: string) { return this.publish.cancel(actor(r), i); }
@@ -208,6 +217,9 @@ export class ContentStudioController {
 	@Get('settings') async allSettings() { return { settings: await this.settings.all(), prompts: await this.settings.prompts(), services: this.studio.health(), spending: await this.settings.spending(), costs: await this.studio.costs(), backups: await this.backup.saved() }; }
 	@Put('settings/:key') saveSettings(@Req() r: any, @Param('key') k: string, @Body() b: any) { return this.settings.save(actor(r), k, b); }
 	@Put('prompts/:key') savePrompt(@Req() r: any, @Param('key') k: string, @Body() b: any) { return this.settings.savePrompt(actor(r), k, b); }
+	@Get('keys') keys() { return this.studio.keys(); }
+	@Put('keys/:name') saveKey(@Req() r: any, @Param('name') n: string, @Body() b: any) { return this.studio.saveKey(actor(r), n, b); }
+	@Delete('keys/:name') @HttpCode(200) removeKey(@Req() r: any, @Param('name') n: string) { return this.studio.removeKey(actor(r), n); }
 	@Post('services/:name/test') @HttpCode(200) test(@Req() r: any, @Param('name') n: string) { return this.studio.test(actor(r), n); }
 	@Post('emergency') @HttpCode(200) emergency(@Req() r: any, @Body() b: any) { return this.studio.setEmergency(actor(r), b); }
 	@Get('export/json') async exportJson(@Req() r: any, @Res() res: any) { await this.store.audit(actor(r), 'backup.json'); res.setHeader('Content-Type', 'application/json; charset=utf-8'); this.backup.stream().on('error', () => res.destroy()).pipe(res); }

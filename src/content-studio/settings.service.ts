@@ -1,8 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { z } from 'zod';
 import { Actor, CsStore, Row } from './cs.store';
 import { CsError, fail, parse } from './cs.errors';
+import { seal, unseal } from './keys';
 
 const color = z.string().regex(/^#[0-9a-f]{6}$/i);
 const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -13,7 +14,7 @@ export const SETTINGS = {
 	calendar: z.object({ hijriOffset: z.number().int().min(-2).max(2), season: z.object({ from: z.string().regex(/^\d\d-\d\d$/), to: z.string().regex(/^\d\d-\d\d$/) }) }),
 	voice: z.object({ voiceId: z.string().max(60).nullable(), voiceName: z.string().max(120).nullable(), model: z.string().regex(/^[a-z0-9_.-]{3,60}$/), stability: z.number().min(0).max(1), similarity: z.number().min(0).max(1), style: z.number().min(0).max(1), speed: z.number().min(0.7).max(1.2) }),
 	publish: z.object({ organizationId: z.string().max(60).nullable(), channels: z.object({ tiktok: z.string().max(60).nullable(), facebook: z.string().max(60).nullable(), instagram: z.string().max(60).nullable() }) }),
-	flow: z.object({ voice: z.enum(['ai', 'mine']) }),
+	flow: z.object({ voice: z.enum(['ai', 'mine', 'none']) }),
 	waitlist: z.object({ enabled: z.boolean(), headline: z.string().trim().min(3).max(120), intro: z.string().trim().max(400), consent: z.string().trim().min(10).max(400) }),
 };
 export type SettingKey = keyof typeof SETTINGS;
@@ -42,10 +43,42 @@ export const PROMPTS: Record<string, { title: string; body: string }> = {
 };
 
 @Injectable()
-export class SettingsService {
+export class SettingsService implements OnModuleInit, OnModuleDestroy {
+	private readonly logger = new Logger('ContentStudioKeys');
+	/** Keys saved on the page, open in memory only. */
+	private saved: Record<string, string> = {};
+	private timer: NodeJS.Timeout | null = null;
 	constructor(private readonly store: CsStore, private readonly config: ConfigService) {}
 
-	env(name: string) { return this.config.get<string>(name)?.trim() || ''; }
+	/** Every key and address is read here: what was saved on the page first, then the server's own .env. */
+	env(name: string) { return this.savedKey(name) || this.config.get<string>(name)?.trim() || ''; }
+
+	/* ---------- Keys typed on the page ---------- */
+	async onModuleInit() {
+		await this.loadKeys();
+		// Another copy of the server may have saved one.
+		this.timer = setInterval(() => void this.loadKeys(), 60_000); this.timer.unref?.();
+	}
+	onModuleDestroy() { if (this.timer) clearInterval(this.timer); }
+	private secret() { return this.config.get<string>('JWT_SECRET')?.trim() || ''; }
+	savedKey(name: string) { return this.saved[name] || ''; }
+	async loadKeys() {
+		try {
+			const next: Record<string, string> = {};
+			for (const r of await this.store.sql('SELECT name, sealed FROM cs_keys')) { const v = unseal(r.sealed, this.secret()); if (v) next[r.name] = v; }
+			this.saved = next;
+		} catch (error: any) { this.logger.warn(`Saved keys were not read: ${error?.message}`); }
+	}
+	/** Null or empty removes it. Values never reach the log. */
+	async setKeys(actor: Actor, values: Record<string, string | null>) {
+		if (!this.secret()) fail('no_secret', 'السيرفر ناقصه JWT_SECRET، فماينفعش نحفظ مفاتيح.', 500);
+		for (const [name, value] of Object.entries(values)) {
+			if (value) await this.store.sql('INSERT INTO cs_keys (name, sealed, saved_by) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET sealed = EXCLUDED.sealed, saved_by = EXCLUDED.saved_by, updated_at = now()', [name, seal(value, this.secret()), actor.name]);
+			else await this.store.sql('DELETE FROM cs_keys WHERE name = $1', [name]);
+		}
+		await this.loadKeys();
+	}
+	keyRows() { return this.store.sql('SELECT name, updated_at FROM cs_keys'); }
 
 	async get<K extends SettingKey>(key: K): Promise<(typeof DEFAULTS)[K]> {
 		const row = await this.store.one('cs_settings', { key }, 'key');

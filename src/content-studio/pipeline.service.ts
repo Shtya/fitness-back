@@ -44,7 +44,7 @@ export class PipelineService implements OnModuleInit {
 		if (kind === 'write') return this.scripts.writer();
 		if (kind === 'voice') return this.voices.health().label;
 		if (kind === 'automedia') return this.media.all().filter(m => m.health().live).map(m => m.health().label.split(' ')[0]).join(' + ') || 'لقطات تجريبية';
-		return kind === 'publish' ? 'Buffer' : 'السيرفر بتاعك';
+		return kind === 'publish' ? 'النشر' : 'السيرفر بتاعك';
 	}
 	private async sent(job: Row) {
 		if (!job.idea_id || !AGENT[job.kind] || job.attempts > 1) return;
@@ -68,7 +68,7 @@ export class PipelineService implements OnModuleInit {
 			voice: () => `ملف صوت ${Math.round((f.audio?.duration_ms || 0) / 1000)} ثانية${f.audio?.demo ? ' (تجريبي)' : ''}`,
 			automedia: () => `${(f.video?.scenes || []).filter((s: any) => s.mediaId).length} لقطات من ${f.video?.scenes?.length || 0}`,
 			render: () => `فيديو ${Math.round((f.video?.duration_ms || 0) / 1000)} ثانية${f.video?.demo ? ' (تجريبي)' : ''}`,
-			publish: () => (post?.demo ? 'نشر تجريبي، مفيش حاجة نزلت فعلًا' : post?.status === 'published' ? 'نزل' : post?.status === 'remote' ? 'Buffer استلمه' : 'مستني تأكيد'),
+			publish: () => (post?.demo ? 'نشر تجريبي، مفيش حاجة نزلت فعلًا' : post?.status === 'published' ? 'نزل' : post?.status === 'remote' ? 'Buffer استلمه، وهينزل في ميعاده' : 'مستني تأكيد'),
 		};
 		await this.store.agent(f.idea.id, AGENT[job.kind], 'got', this.service(job.kind), body[job.kind]());
 	}
@@ -121,7 +121,7 @@ export class PipelineService implements OnModuleInit {
 		});
 	}
 
-	private async step(f: Facts) {
+	private async step(f: Facts): Promise<void> {
 		const id = f.idea.id;
 		if (!f.version) {
 			const gap = f.sources.find(s => sourceGaps(s).length);
@@ -132,7 +132,9 @@ export class PipelineService implements OnModuleInit {
 		}
 		if (!f.scriptApproval || f.videoApproval) return;
 		if (!f.audio) {
-			if ((await this.settings.get('flow')).voice === 'mine') return;
+			const from = (await this.settings.get('flow')).voice;
+			if (from === 'mine') return;
+			if (from === 'none') { await this.voice.silent(SYSTEM, id); return this.step(await this.flow.facts(id)); }
 			return void (await this.voice.generate(SYSTEM, id, await this.voice.choice()));
 		}
 		if (f.audio.status !== 'ready') return void (await this.jobs.system('voice', { ideaId: id, refId: f.audio.id }));

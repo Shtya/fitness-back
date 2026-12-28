@@ -154,7 +154,7 @@ export class VoiceService implements OnModuleInit {
 	}
 
 	/** A real narrator's recording: the whole text in one file, or one sentence. */
-	async upload(actor: Actor, ideaId: string, upload: { path: string; originalname: string }, sceneId?: string) {
+	async upload(actor: Actor, ideaId: string, upload: { path: string; originalname: string }, sceneId?: string, ai = false) {
 		const f = await this.ready(ideaId);
 		const info = await this.files.inspect(upload.path, upload.originalname, ['audio']);
 		if (info.durationMs! > 180_000) fail('too_long', 'التسجيل أطول من 3 دقايق. قصّه وارفعه تاني.', 400);
@@ -172,7 +172,7 @@ export class VoiceService implements OnModuleInit {
 			message = cut.guessed ? `مالقيناش سكتة واضحة عند ${cut.guessed} جملة، فالتوقيت تقريبي. شوف المعاينة كويس.` : 'اتظبط التوقيت على السكتات اللي في التسجيل.';
 		}
 		const mixed = sceneId && f.audio!.mode === 'ai';
-		const audio = await this.fresh(actor, f, { mode: mixed ? 'ai' : 'upload', voice: mixed ? f.audio!.voice : null, segments, status: 'ready', duration_ms: segments.reduce((n, s) => n + s.durationMs, 0), demo: segments.some(s => s.demo) });
+		const audio = await this.fresh(actor, f, { mode: mixed ? 'ai' : 'upload', voice: mixed ? f.audio!.voice : { ai: ai || Boolean(sceneId && f.audio?.voice?.ai) }, segments, status: 'ready', duration_ms: segments.reduce((n, s) => n + s.durationMs, 0), demo: segments.some(s => s.demo) });
 		await this.store.audit(actor, 'voice.upload', ideaId, { sceneId });
 		return { audio, message, stage: await this.flow.settle(ideaId) };
 	}

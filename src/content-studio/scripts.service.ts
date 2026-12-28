@@ -37,7 +37,7 @@ export class ScriptsService {
 		const text = spokenText(content);
 		const old = await this.store.sql(`SELECT i.title, v.content FROM cs_ideas i JOIN cs_script_versions v ON v.id = i.version_id WHERE i.id <> $1 AND i.archived_at IS NULL AND ($2::uuid IS NULL OR i.id <> $2) ORDER BY v.created_at DESC LIMIT 400`, [f.idea.id, f.idea.parent_id]);
 		const similar = old.map(o => ({ title: o.title as string, score: similarity(text, spokenText(o.content)) })).filter(o => o.score >= SIMILAR).sort((a, b) => b.score - a.score)[0] || null;
-		const list = check(content, f.sources, { quran: this.quran, banned: (await this.settings.get('brand')).banned, similar });
+		const list = check(content, f.sources, { quran: this.quran, banned: (await this.settings.get('brand')).banned, similar: f.idea.own === 'video' ? null : similar, own: f.idea.own });
 		for (const n of (f.version?.content === content && f.version?.review?.notes) || []) list.push({ code: 'unsupported', level: 'warn', message: `فحص الـAI: ${n}` });
 		return list;
 	}
@@ -96,6 +96,9 @@ export class ScriptsService {
 		await this.save(actor, f, content, { origin: 'ai', action, model, demo });
 		return { enough: true, ...(await this.detail(ideaId)) };
 	}
+
+	/** The first version of a text the owner wrote. */
+	async own(actor: Actor, ideaId: string, content: Content) { return this.save(actor, await this.flow.facts(ideaId), content, { origin: 'manual' }); }
 
 	async edit(actor: Actor, ideaId: string, body: unknown) {
 		const f = await this.flow.facts(ideaId);

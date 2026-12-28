@@ -26,7 +26,12 @@ const wait = (attempt: number, seconds = 0) => new Promise(done => setTimeout(do
 
 function explain(service: string, status: number, body: string) {
 	if (/quota_exceeded|insufficient_credits|credit/i.test(body)) return `رصيد ${service} خلص. اشحنه من حسابك وجرّب تاني.`;
-	if (status === 401 || status === 403) return `${service} رفض المفتاح، أو المفتاح ناقصه صلاحية. راجعه على السيرفر.`;
+	// Meta answers 400 for almost everything and puts the reason inside.
+	const meta = /^(Facebook|Instagram)$/.test(service) ? (() => { try { return JSON.parse(body).error; } catch { return null; } })() : null;
+	if (meta?.code === 190) return 'التوكن بتاع Facebook انتهى أو اتلغى. اعمل واحد جديد وحطه من المفاتيح.';
+	if ([10, 200, 283].includes(meta?.code)) return `التوكن ناقصه صلاحية النشر على ${service}. اعمله تاني واختار كل الصلاحيات المكتوبة جنب الخانة.`;
+	if (meta && status < 500 && status !== 429) return `${service} رفض الطلب: ${String(meta.error_user_msg || meta.message || status).slice(0, 220)}`;
+	if (status === 401 || status === 403) return `${service} رفض المفتاح، أو المفتاح ناقصه صلاحية. راجعه من المفاتيح.`;
 	if (status === 402) return `${service} محتاج اشتراك أو رصيد عشان ينفذ الطلب ده.`;
 	if (status === 404) return `العنصر المطلوب مش موجود على ${service}.`;
 	if (status === 429) return `وصلنا لحد الطلبات على ${service}. استنى شوية وجرّب تاني.`;

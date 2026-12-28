@@ -50,6 +50,19 @@ export function normalize(input: z.infer<typeof ContentInput>, sources: Row[]): 
 	return { hooks: input.hooks, hook, scenes, captions: input.captions, hashtags: [...new Set(input.hashtags.map(h => `#${h.replace(/^#+/, '').replace(/\s+/g, '_')}`).filter(h => h.length > 1))] };
 }
 
+/** The owner's own words cut into scenes at line ends and full stops. Not one word changes. */
+export function ownScenes(raw: string, footage: string[] = []) {
+	const parts = raw.split(/\r?\n+/).flatMap(l => (wordCount(l) > 28 || l.length > 240 ? l.split(/(?<=[.!؟?؛])\s+/) : [l])).map(l => l.trim()).filter(l => wordCount(l));
+	// A sentence with no stop in it is cut between two words.
+	const cut = parts.flatMap(p => { const out: string[] = []; let now = ''; for (const w of p.split(/\s+/)) { if (now && (now.length + w.length > 230)) { out.push(now); now = ''; } now = now ? `${now} ${w}` : w.slice(0, 230); } return now ? [...out, now] : out; });
+	if (!cut.length) return { hook: '', scenes: [] as any[] };
+	const [hook, ...rest] = cut;
+	// At most 14 scenes: the shortest neighbours are joined first.
+	while (rest.length > 13) { let at = 0; for (let i = 1; i < rest.length - 1; i++) if (rest[i].length + rest[i + 1].length < rest[at].length + rest[at + 1].length) at = i; rest.splice(at, 2, `${rest[at]} ${rest[at + 1]}`); }
+	const query = (i: number) => (footage.length ? footage : ['calm nature', 'morning light', 'trees wind', 'sky clouds'])[i % (footage.length || 4)].slice(0, 80);
+	return { hook, scenes: [{ role: 'hook' as const, say: hook, show: '', query: query(0) }, ...rest.map((say, i) => ({ role: 'body' as const, say: say.slice(0, 700), show: '', query: query(i + 1) }))] };
+}
+
 export const spokenText = (c: Content) => c.scenes.map(s => s.say).filter(Boolean).join(' ');
 /** Same voice file needed. */
 export const audioHash = (c: Content) => sha(c.scenes.map(s => (s.role === 'ayah' ? ['ayah', s.sourceId] : s.say)));
@@ -104,10 +117,11 @@ export function strayQuran(raw: string, c: { ayahs: Row[]; quran: QuranService }
 }
 
 /** "block" is one of the rules that cannot be broken. "warn" needs the owner's explicit yes. */
-export function check(c: Content, sources: Row[], ctx: { quran: QuranService; banned?: string[]; similar?: { title: string } | null }): Issue[] {
+export function check(c: Content, sources: Row[], ctx: { quran: QuranService; banned?: string[]; similar?: { title: string } | null; own?: string | null }): Issue[] {
 	const out: Issue[] = [];
 	const add = (level: Issue['level'], code: string, message: string, scene?: string) => { if (!out.some(i => i.code === code && i.scene === scene)) out.push({ code, level, message, scene }); };
-	if (!sources.length) add('block', 'no_source', 'مفيش مصدر مربوط بالفكرة. اربط مصدر متراجع الأول.');
+	// The owner's own words need no linked source, only a clear yes. Verses, hadith and quotes still do, further down.
+	if (!sources.length) ctx.own ? add('warn', 'no_source', 'مفيش مصدر مكتوب. لو فيه معلومة منقولة، ضيف مصدرها.') : add('block', 'no_source', 'مفيش مصدر مربوط بالفكرة. اربط مصدر متراجع الأول.');
 	for (const s of sources) if (!sourceOk(s)) add('block', 'source_pending', `المصدر "${s.title}" لسه ماتراجعش${sourceGaps(s).length ? ` وناقصه: ${sourceGaps(s).join('، ')}` : ''}.`);
 	for (const s of sources) if (s.kind === 'hadith' && re('(?:ضعيف|موضوع|منكر|لا يصح)').test(plain(s.grade || ''))) add('warn', 'weak_hadith', `درجة الحديث "${s.grade}". راجع أهل العلم قبل ما تنشره.`);
 	const ayahs = sources.filter(s => s.kind === 'ayah');
@@ -122,7 +136,7 @@ export function check(c: Content, sources: Row[], ctx: { quran: QuranService; ba
 	for (const s of c.scenes) {
 		if (s.role === 'ayah' && !ayahs.some(a => a.id === s.sourceId)) add('block', 'ayah_unlinked', 'مشهد الآية لازم يبقى مربوط بآية من مصادر الفكرة.', s.id);
 		if (s.role === 'hadith' && !hadiths.some(a => a.id === s.sourceId)) add('block', 'hadith_unlinked', 'مشهد الحديث لازم يبقى مربوط بحديث من مصادر الفكرة.', s.id);
-		if (!['ayah', 'hadith'].includes(s.role) && !s.say && !s.show) add('block', 'empty_scene', 'في مشهد فاضي. اكتب فيه أو امسحه.', s.id);
+		if (ctx.own !== 'video' && !['ayah', 'hadith'].includes(s.role) && !s.say && !s.show) add('block', 'empty_scene', 'في مشهد فاضي. اكتب فيه أو امسحه.', s.id);
 		if (/\b(prophet|muhammad|mohammed|jesus|moses|companions?|sahaba|angel)\b/i.test(s.query)) add('block', 'depiction', 'كلمات البحث فيها تجسيد لنبي أو صحابي. غيّرها للقطة طبيعة أو مكان.', s.id);
 	}
 	for (const f of fields) {
@@ -140,6 +154,7 @@ export function check(c: Content, sources: Row[], ctx: { quran: QuranService; ba
 		for (const b of ctx.banned || []) if (plain(b) && re(plain(b)).test(p)) note('warn', 'banned', `فيه كلمة من الممنوعات: ${b}`, f.scene);
 	}
 	const count = wordCount(spokenText(c));
+	if (ctx.own) { if (ctx.similar) add('warn', 'similar', `شبه فيديو قبل كده: ${ctx.similar.title}`); return out; }
 	if (count < 60 || count > 90) add('warn', 'length', `النص ${count} كلمة. الأنسب من 60 لـ90.`);
 	const s = seconds(c, sources);
 	if (s < 25 || s > 50) add('warn', 'duration', `المدة المتوقعة ${s} ثانية. الأنسب من 30 لـ45.`);

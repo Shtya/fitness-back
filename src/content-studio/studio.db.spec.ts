@@ -14,7 +14,8 @@ import { cairoDay, cairoLocal } from './cs.dates';
 import { FilesService } from './files.service';
 import { GrowthService } from './growth.service';
 import { JobsService } from './jobs.service';
-import { tone } from './providers/ffmpeg';
+import { ffmpeg, tone } from './providers/ffmpeg';
+import { MetaProvider } from './providers/meta.provider';
 import { LocalRenderProvider } from './providers/render.provider';
 import { PublishService } from './publish.service';
 import { SettingsService } from './settings.service';
@@ -26,11 +27,11 @@ const url = process.env.CONTENT_STUDIO_TEST_DB || '';
 const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 (safe ? describe : describe.skip)('Content studio on a real database', () => {
 	jest.setTimeout(60_000);
-	let app: INestApplication, db: DataSource, jobs: JobsService, publish: PublishService, http: any;
+	let settings: SettingsService, app: INestApplication, db: DataSource, jobs: JobsService, publish: PublishService, http: any;
 	const env: Record<string, string> = {};
 	const storage = mkdtempSync(join(tmpdir(), 'cs-spec-'));
 	const calls: { path: string; body: any; headers: any }[] = [];
-	let mock: Server, base = '', buffer: any = {}, telegram: any[] = [];
+	let mock: Server, base = '', graph: any = null, buffer: any = {}, telegram: any[] = [];
 	const get = (p: string, role = 'super_admin') => request(http).get(`/content-studio/${p}`).set('x-role', role);
 	const post = (p: string, b: any = {}, role = 'super_admin') => request(http).post(`/content-studio/${p}`).set('x-role', role).send(b);
 	const patch = (p: string, b: any = {}) => request(http).patch(`/content-studio/${p}`).set('x-role', 'super_admin').send(b);
@@ -43,6 +44,7 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 	let gemini: (b: any) => any = () => ({});
 
 	beforeAll(async () => {
+		process.env.JWT_SECRET ||= 'studio-spec-secret';
 		const speech = (await tone(1.5, 220)).toString('base64');
 		mock = createServer((req, res) => {
 			const parts: Buffer[] = [];
@@ -55,6 +57,7 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 				if (req.url!.startsWith('/w/api.php')) { const u = new URL(req.url!, 'http://x'); return json(u.searchParams.get('list') ? { query: { search: [{ pageid: 7 }] } } : { query: { pages: [{ title: 'زيت الزيتون', extract: 'زيت يستخرج من ثمار الزيتون. '.repeat(20) }] } }); }
 				if (req.url === '/v1beta/interactions') return json({ steps: [{ type: 'model_output', content: [gemini(body)] }] });
 				if (req.url === '/upload') return json({ id: 'asset1' });
+				if (/^\/(v27\.0|video-upload|ig-api-upload)\//.test(req.url!)) return graph(req.method!, req.url!, body, json, res);
 				if (req.url === '/buffer') return buffer.reply(body, json, res);
 				if (req.url!.includes('/getUpdates')) return json({ ok: true, result: telegram.splice(0) });
 				if (req.url!.includes('/sendMessage')) return json({ ok: true, result: {} });
@@ -68,9 +71,9 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 			.overrideGuard(JwtAuthGuard).useClass(FakeJwt)
 			.overrideProvider(LocalRenderProvider).useValue({ health: () => ({ name: 'render', label: '', live: true }), test: async () => ({ ok: true, message: '' }), still: async () => Buffer.from('x'), slide: async () => Buffer.from('x'), render: async (i: any) => { await i.onProgress(50, 'x'); writeFileSync(i.out, `video ${Date.now()} ${i.width}`); writeFileSync(i.cover, 'c'); return { durationMs: 30000 }; } })
 			.compile();
-		db = mod.get(DataSource);
+		db = mod.get(DataSource); settings = mod.get(SettingsService);
 		await q(`DROP TABLE IF EXISTS ${TABLES.join(', ')} CASCADE`);
-		jest.spyOn(mod.get(SettingsService), 'env').mockImplementation(((k: string) => env[k] || '') as any);
+		jest.spyOn(mod.get(SettingsService), 'env').mockImplementation(((k: string) => settings.savedKey(k) || env[k] || '') as any);
 		Object.assign(env, { CONTENT_STUDIO_STORAGE_DIR: storage, CONTENT_STUDIO_WORKER: 'false' });
 		app = mod.createNestApplication();
 		app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
@@ -374,6 +377,128 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 		});
 	});
 
+	describe('What the owner brings, their keys, and the daily queue', () => {
+		const clip = join(storage, 'mine.mp4');
+		const ownVideo = async (title: string, caption = 'وصف من عندي #زيت') => (await request(http).post('/content-studio/own/video').set('x-role', 'super_admin').field('title', title).field('caption', caption).attach('file', clip).expect(201)).body.id as string;
+		const okay = async (id: string) => {
+			const s = (await get(`ideas/${id}/script`)).body, v = (await get(`ideas/${id}/video`)).body;
+			await post(`ideas/${id}/script/approve`, { versionId: s.version.id, acknowledge: s.issues.filter((i: any) => i.level === 'warn').map((i: any) => i.code) }).expect(200);
+			await post(`ideas/${id}/video/approve`, { videoId: v.video.id }).expect(200);
+		};
+		beforeAll(async () => { await ffmpeg(['-f', 'lavfi', '-i', 'testsrc=s=540x960:d=4:r=10', '-pix_fmt', 'yuv420p', clip]); });
+
+		it('takes a written text as it is, asks for one approval, and never calls an AI', async () => {
+			calls.length = 0;
+			const words = 'الزيت بيتحفظ في إزازة غامقة.\nحطه بعيد عن البوتاجاز.\nالحرارة والنور بيغيروا طعمه.';
+			const { id, stage: at } = (await post('own/text', { text: words, footage: 'olive oil, kitchen' }).expect(201)).body;
+			expect(at).toBe('script_review');
+			const s = (await get(`ideas/${id}/script`)).body;
+			expect(s.content.scenes.map((x: any) => x.say).join('\n')).toBe(words);
+			expect(s.issues.map((i: any) => i.level)).toEqual(['warn']);
+			await put('settings/flow', { voice: 'none' }).expect(200);
+			await post(`ideas/${id}/go`, { versionId: s.version.id, sourceIds: [], acknowledge: ['no_source'] }).expect(200);
+			await jobs.drain();
+			expect(await stage(id)).toBe('video_review');
+			expect(calls.filter(c => /interactions|with-timestamps/.test(c.path))).toHaveLength(0);
+			await put('settings/flow', { voice: 'ai' }).expect(200);
+			const bad = (await post('own/text', { text: 'قال رسول الله كلمة من غير مصدر' }).expect(201)).body.id;
+			const b = (await get(`ideas/${bad}/script`)).body;
+			await post(`ideas/${bad}/script/approve`, { versionId: b.version.id, acknowledge: ['no_source'] }).expect(422);
+			await post(`ideas/${id}/move`, { to: 'archived' }).expect(200);
+		});
+
+		it('takes a finished video, and still will not schedule it before the owner approves', async () => {
+			const id = await ownVideo('فيديو من عندي');
+			expect(await stage(id)).toBe('video_review');
+			const v = (await get(`ideas/${id}/video`)).body;
+			expect(v).toMatchObject({ own: true, video: { hasFile: true, hasCover: true } });
+			await post(`ideas/${id}/publish`, { posts: [{ platform: 'facebook', scheduledAt: later() }], checklist }).expect(409);
+			await post(`ideas/${id}/video/render`).expect(409);
+			await okay(id);
+			expect(await stage(id)).toBe('approved');
+			const c = (await get(`ideas/${id}/script`)).body.content;
+			await put(`ideas/${id}/script`, { ...c, captions: { ...c.captions, facebook: 'وصف جديد' } }).expect(200);
+			expect(await stage(id)).toBe('video_review'); // A changed caption needs a new yes.
+			await request(http).post(`/content-studio/ideas/${id}/own/video`).set('x-role', 'super_admin').attach('file', clip).expect(200);
+			expect((await get(`ideas/${id}/video`)).body.approved).toBe(false);
+			await request(http).post('/content-studio/own/video').set('x-role', 'super_admin').field('title', 'x').attach('file', Buffer.from('not a video'), 'x.mp4').expect(400);
+			await post(`ideas/${id}/move`, { to: 'archived' }).expect(200);
+		});
+
+		it('gives each ready video its own day, and changes the order', async () => {
+			const ids = [];
+			for (const t of ['دور أول', 'دور تاني', 'دور تالت']) { const id = await ownVideo(t); await okay(id); await post(`ideas/${id}/queue`, { platforms: ['facebook', 'instagram'], checklist }).expect(200); ids.push(id); }
+			const mine = async () => (await get('queue')).body.items.filter((i: any) => ids.includes(i.ideaId));
+			const before = await mine();
+			expect(new Set(before.map((i: any) => i.day)).size).toBe(3);
+			expect(before.every((i: any) => i.posts.length === 2 && i.movable)).toBe(true);
+			await post('queue/order', { ideaIds: [ids[2], ids[0], ids[1]] }).expect(200);
+			const after = await mine();
+			expect(after.map((i: any) => i.ideaId)).toEqual([ids[2], ids[0], ids[1]]);
+			expect(after.map((i: any) => i.day)).toEqual(before.map((i: any) => i.day));
+			await post('queue/order', { ideaIds: [ids[0], '00000000-0000-4000-8000-000000000000'] }).expect(409);
+			for (const id of ids) for (const p of (await q('SELECT id FROM cs_posts WHERE idea_id = $1', [id]))) await request(http).delete(`/content-studio/posts/${p.id}`).set('x-role', 'super_admin').expect(200);
+		});
+
+		it('keeps a key encrypted, uses it, and never gives it back', async () => {
+			Object.assign(env, { PEXELS_BASE_URL: `${base}/nothing` });
+			const secret = 'pexels-typed-by-owner';
+			const saved = await put('keys/pexels', { value: secret }).expect(200);
+			expect(saved.body.ok).toBe(false); // This address is not Pexels: the answer says so instead of pretending.
+			expect(settings.env('PEXELS_API_KEY')).toBe(secret);
+			const [row] = await q('SELECT * FROM cs_keys');
+			expect(JSON.stringify(row)).not.toContain(secret);
+			for (const p of ['keys', 'settings', 'audit', 'export/json']) expect(JSON.stringify((await get(p)).body)).not.toContain(secret);
+			await settings.loadKeys(); expect(settings.env('PEXELS_API_KEY')).toBe(secret);
+			await put('keys/pexels', { value: 'two words' }).expect(400);
+			await put('keys/constructor', { value: 'xxxxx' }).expect(404);
+			await request(http).delete('/content-studio/keys/pexels').set('x-role', 'super_admin').expect(200);
+			expect(settings.env('PEXELS_API_KEY')).toBe('');
+		});
+
+		it('posts straight to the page once, even when the answer is cut, and asks which page first', async () => {
+			Object.assign(env, { META_GRAPH_URL: base, META_UPLOAD_URL: base });
+			app.get(MetaProvider).pause = 5;
+			let made = 0, finished = 0, cut = true, seen = 0;
+			graph = (method: string, url: string, body: any, json: any, res: any) => {
+				if (url.includes('/me/accounts')) return json({ data: ['111', '222'].map(id => ({ id, name: `صفحة ${id}`, access_token: `page-token-${id}`, instagram_business_account: id === '222' ? { id: '99', username: 'zeit' } : undefined })) });
+				if (url.includes('/222/video_reels') && body.upload_phase === 'start') { made++; return json({ video_id: '700' }); }
+				if (url.startsWith('/video-upload/')) return json({ success: true });
+				if (url.includes('/222/video_reels') && body.upload_phase === 'finish') { finished++; if (cut) { cut = false; return res.destroy(); } return json({ success: true }); }
+				if (url.includes('/700?')) return json({ status: { video_status: 'processing', uploading_phase: { status: 'complete' }, publishing_phase: { status: finished && seen++ > 0 ? 'complete' : finished ? 'in_progress' : 'not_started' } } });
+				if (url.includes('/99/media_publish')) return json({ id: '801' });
+				if (url.includes('/99/media')) return json({ id: '800' });
+				if (url.startsWith('/ig-api-upload/')) return json({ success: true });
+				if (url.includes('/800?')) return json({ status_code: 'FINISHED' });
+				if (url.includes('/801?')) return json({ permalink: 'https://www.instagram.com/reel/x' });
+				return json({ error: { code: 100, message: `${method} ${url}` } }, 400);
+			};
+			const ask = (await put('keys/meta', { value: 'user-token' }).expect(200)).body;
+			expect(ask).toMatchObject({ ok: false, pages: [{ id: '111' }, { id: '222' }] });
+			expect(JSON.stringify(ask)).not.toContain('page-token');
+			expect((await put('keys/meta', { value: 'user-token', pageId: '222' }).expect(200)).body.ok).toBe(true);
+			expect((await get('keys')).body.find((k: any) => k.name === 'meta')).toMatchObject({ from: 'page', account: { page: 'صفحة 222', instagram: 'zeit' } });
+
+			const id = await ownVideo('نشر مباشر'); await okay(id);
+			await post(`ideas/${id}/publish`, { posts: [{ platform: 'tiktok', scheduledAt: later() }], checklist }).expect(422); // TikTok has no connection.
+			await post(`ideas/${id}/publish`, { posts: [{ platform: 'facebook', scheduledAt: later(5) }, { platform: 'instagram', scheduledAt: later(5) }], checklist }).expect(200);
+			calls.length = 0;
+			await publish.due(); await jobs.drain();
+			expect(calls).toHaveLength(0); // Nothing leaves before its minute.
+			await q('UPDATE cs_posts SET scheduled_at = now() WHERE idea_id = $1', [id]);
+			await publish.due(); await jobs.drain();
+			await q("UPDATE cs_jobs SET run_after = now() WHERE status = 'queued'"); await publish.due(); await jobs.drain();
+			const rows = await q('SELECT platform, status, url, via FROM cs_posts WHERE idea_id = $1 ORDER BY platform', [id]);
+			expect(rows).toEqual([{ platform: 'facebook', status: 'published', url: 'https://www.facebook.com/reel/700', via: 'meta' }, { platform: 'instagram', status: 'published', url: 'https://www.instagram.com/reel/x', via: 'meta' }]);
+			expect(made).toBe(1);
+			expect(calls.find(c => c.path.startsWith('/video-upload/'))!.headers.authorization).toBe('OAuth page-token-222');
+			expect(calls.filter(c => c.path.includes('media_publish'))).toHaveLength(1);
+			expect(await stage(id)).toBe('published');
+			await request(http).delete('/content-studio/keys/meta').set('x-role', 'super_admin').expect(200);
+			expect((await get(`ideas/${id}/publish`)).body.live).toBe(false);
+		});
+	});
+
 	it('Telegram: only the owner chat can add ideas', async () => {
 		Object.assign(env, { CONTENT_STUDIO_TELEGRAM_BOT_TOKEN: 'tok', CONTENT_STUDIO_TELEGRAM_CHAT_ID: '77', TELEGRAM_API_BASE_URL: base });
 		const m = (id: number, chat: number, text: string) => ({ update_id: id, message: { chat: { id: chat, type: 'private' }, text } });
@@ -401,7 +526,7 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 		const rep = (await post('reports').expect(201)).body;
 		expect(rep.body.enough).toBe(false); expect(rep.body.note).toContain('قليلة'); expect(rep.body.ideas).toEqual([]);
 		const perf = (await get('performance')).body;
-		const p = perf.posts[0];
+		const p = perf.posts.find((x: any) => x.title !== 'نشر مباشر');
 		await post(`posts/${p.id}/metrics`, { views: 120, saves: 4 }).expect(201);
 		const csv = (await get('performance/csv')).text;
 		expect((await post('performance/csv', { csv }).expect(200)).body.saved).toBeGreaterThan(0);
@@ -439,7 +564,7 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 		const c = (await get('calendar?from=2027-02-01&to=2027-02-28').expect(200)).body;
 		expect(c.days).toHaveLength(28); expect(c.days.some((d: any) => d.occasions.some((o: any) => o.key === 'ramadan'))).toBe(true);
 		const j = JSON.parse((await get('export/json').buffer(true).parse((r: any, cb: any) => { let s = ''; r.setEncoding('utf8'); r.on('data', (x: string) => (s += x)).on('end', () => cb(null, s)); })).body);
-		expect(Object.keys(j.tables)).toHaveLength(TABLES.length);
+		expect(Object.keys(j.tables)).toHaveLength(TABLES.length - 1); expect(j.tables).not.toHaveProperty('cs_keys');
 		await get('calendar?from=x&to=y').expect(400);
 		await get('ideas/not-an-id').expect(400);
 		await post('ideas', { title: '' }).expect(400);

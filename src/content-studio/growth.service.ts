@@ -113,7 +113,7 @@ export class GrowthService {
 	async sync() {
 		if (!this.buffer.health().live) return 0;
 		let saved = 0;
-		for (const p of await this.store.sql(`SELECT * FROM cs_posts WHERE status = 'published' AND remote_id IS NOT NULL AND published_at > now() - interval '60 days'`)) {
+		for (const p of await this.store.sql(`SELECT * FROM cs_posts WHERE status = 'published' AND via = 'buffer' AND remote_id IS NOT NULL AND published_at > now() - interval '60 days'`)) {
 			const m = (await this.buffer.status(p.remote_id).catch(() => null))?.metrics;
 			if (!m || !Object.keys(m).length) continue;
 			await this.saveMetrics(p.id, { views: m.views, saves: m.saves, shares: m.shares, comments: m.comments, followers: m.follows, likes: m.reactions ?? m.likes, avgWatchS: m.averageTimeWatched } as any, 'buffer').then(() => saved++).catch(() => undefined);
@@ -159,8 +159,9 @@ export class GrowthService {
 	async derive(actor: Actor, ideaId: string, body: unknown) {
 		const { kind } = parse(z.object({ kind: z.enum(['part2', 'new_hook']) }), body);
 		const f = await this.flow.facts(ideaId);
+		if (kind === 'new_hook' && f.idea.own === 'video') fail('own_video', 'ده فيديو جاهز من عندك. عدّل بدايته عندك وارفعه كمحتوى جديد.');
 		if (kind === 'new_hook' && !f.content) fail('no_script', 'الفيديو ده ملوش نص محفوظ.');
-		const idea = await this.ideas.insert(actor, { title: `${kind === 'part2' ? 'جزء تاني' : 'بداية مختلفة'}: ${f.idea.title}`.slice(0, 200), category: f.idea.category, tags: f.idea.tags, priority: 1, parent_id: ideaId, relation: kind, origin: 'winner', notes: f.idea.notes });
+		const idea = await this.ideas.insert(actor, { title: `${kind === 'part2' ? 'جزء تاني' : 'بداية مختلفة'}: ${f.idea.title}`.slice(0, 200), category: f.idea.category, tags: f.idea.tags, priority: 1, parent_id: ideaId, relation: kind, own: kind === 'new_hook' ? f.idea.own : null, origin: 'winner', notes: f.idea.notes });
 		for (const s of f.sources) await this.store.insertOnce('cs_idea_sources', { idea_id: idea.id, source_id: s.id });
 		if (kind === 'new_hook') await this.scripts.edit(actor, idea.id, normalize({ ...f.content!, hook: (f.content!.hook + 1) % f.content!.hooks.length } as any, f.sources));
 		await this.store.audit(actor, `idea.${kind}`, idea.id, { from: ideaId });

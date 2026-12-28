@@ -5,8 +5,9 @@ import { addDays, cairoLocal, cairoToUtc, hijri, occasionsOn, weekStart } from '
 import { CS_SCHEMA } from './cs.schema';
 import { csvCell, readCsv } from './growth.service';
 import { contactOf } from './launch.service';
+import { seal, unseal } from './keys';
 import { QuranService } from './quran.service';
-import { audioHash, check, contentHash, needsScholar, normalize, visualHash } from './script.logic';
+import { audioHash, check, contentHash, needsScholar, normalize, ownScenes, visualHash } from './script.logic';
 import { align, buildTimeline, cutRecording, pronounce, spread } from './timeline';
 
 const quran = new QuranService();
@@ -106,6 +107,19 @@ describe('Voice and timing', () => {
 		expect(r.segments[1].from).toBeCloseTo(6);
 		expect(r.guessed).toBe(0);
 	});
+});
+
+describe('The owner\'s own text', () => {
+	it('is cut into scenes without changing a word, and never more than 14', () => {
+		const long = Array.from({ length: 40 }, (_, i) => `جملة رقم ${i} فيها كلام عادي.`).join('\n');
+		const r = ownScenes(long);
+		expect(r.scenes.length).toBeLessThanOrEqual(14);
+		expect(r.scenes.map(s => s.say).join(' ').split(/\s+/)).toEqual(long.split(/\s+/));
+		const one = ownScenes('كلمة '.repeat(120).trim());
+		expect(one.scenes.map(s => s.say).join(' ')).toBe('كلمة '.repeat(120).trim());
+		expect(ownScenes('أهلا', ['olive oil']).scenes).toEqual([{ role: 'hook', say: 'أهلا', show: '', query: 'olive oil' }]);
+	});
+	it('locks a key so that only the same server opens it', () => { const s = seal('abc-123', 'one'); expect(s).not.toContain('abc-123'); expect(unseal(s, 'one')).toBe('abc-123'); expect(unseal(s, 'two')).toBeNull(); });
 });
 
 describe('Small tools', () => {
