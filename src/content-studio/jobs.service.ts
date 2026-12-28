@@ -7,6 +7,7 @@ import { SettingsService } from './settings.service';
 
 export type JobContext = { progress: (percent: number, message?: string) => Promise<void>; cancelled: () => Promise<boolean> };
 type Handler = { label: string; run: (job: Row, ctx: JobContext) => Promise<void>; /** Keeps working during an emergency stop. */ always?: boolean };
+type Watcher = { start: (job: Row) => Promise<void>; done: (job: Row) => Promise<void>; failed: (job: Row, reason: string) => Promise<void> };
 const STALE = `interval '3 minutes'`;
 
 /** Background queue kept in Postgres: survives restarts, and no request waits for a long task. */
@@ -14,6 +15,7 @@ const STALE = `interval '3 minutes'`;
 export class JobsService implements OnApplicationBootstrap, OnApplicationShutdown {
 	private readonly logger = new Logger('ContentStudioJobs');
 	private readonly handlers = new Map<string, Handler>();
+	private watcher: Watcher | null = null;
 	private timer: NodeJS.Timeout | null = null;
 	private busy = false;
 	private closing = false;
@@ -21,6 +23,9 @@ export class JobsService implements OnApplicationBootstrap, OnApplicationShutdow
 	constructor(private readonly store: CsStore, private readonly settings: SettingsService, private readonly flow: FlowService, private readonly notify: NotifyService) {}
 
 	register(kind: string, handler: Handler) { this.handlers.set(kind, handler); }
+	watch(watcher: Watcher) { this.watcher = watcher; }
+	/** Notes about a job never decide whether the job itself worked. */
+	private async tell(work?: Promise<void>) { await work?.catch(error => this.logger.warn(`Note: ${error?.message}`)); }
 	enabled() { const own = this.settings.env('CONTENT_STUDIO_WORKER'); return own ? own === 'true' : this.settings.env('BACKGROUND_JOBS_ENABLED').toLowerCase() !== 'false'; }
 	onApplicationBootstrap() { if (this.enabled()) { this.timer = setInterval(() => void this.tick(), 2500); this.timer.unref?.(); } }
 	onApplicationShutdown() { this.closing = true; if (this.timer) clearInterval(this.timer); }
@@ -90,12 +95,13 @@ export class JobsService implements OnApplicationBootstrap, OnApplicationShutdow
 			cancelled: async () => stopped ||= (!handler.always && (await this.settings.emergency())) || (await this.store.one('cs_jobs', { id: job.id }))?.status !== 'running',
 		};
 		try {
+			await this.tell(this.watcher?.start(job));
 			await handler.run(job, ctx);
 			if (stopped) throw new Error('stopped');
-			await this.store.update('cs_jobs', { id: job.id, status: 'running' }, { status: 'done', progress: 100, message: 'خلصت' });
+			if (await this.store.update('cs_jobs', { id: job.id, status: 'running' }, { status: 'done', progress: 100, message: 'خلصت' })) await this.tell(this.watcher?.done(job));
 		} catch (error: any) {
 			const paused = error?.getResponse?.()?.code === 'emergency' || (stopped && (await this.settings.emergency()));
-			const reason = error?.getResponse?.()?.message || (error?.name === 'Error' || error?.service ? error.message : '') || 'حصل خطأ غير متوقع.';
+			const reason = error?.getResponse?.()?.message || (error?.service || /[\u0600-\u06FF]/.test(error?.message) ? error.message : '') || 'حصل خطأ غير متوقع.';
 			if (!error?.getResponse && !error?.service) this.logger.error(`${job.kind} ${job.id}: ${error?.stack || error?.message}`);
 			else this.logger.warn(`${job.kind} ${job.id}: ${reason} ${error?.log ? String(error.log).slice(-300) : ''}`);
 			if (paused) await this.store.sql(`UPDATE cs_jobs SET status = 'queued', attempts = attempts - 1, message = 'مستنية بعد إيقاف الطوارئ', updated_at = now() WHERE id = $1 AND status = 'running'`, [job.id]);
@@ -105,6 +111,7 @@ export class JobsService implements OnApplicationBootstrap, OnApplicationShutdow
 				await this.store.sql(`UPDATE cs_jobs SET status = 'failed', error = $2, message = 'فشلت', updated_at = now() WHERE id = $1`, [job.id, reason]);
 				if (job.idea_id) {
 					await this.flow.failIdea(job.idea_id, { step: handler.label, reason, jobId: job.id });
+					await this.tell(this.watcher?.failed(job, reason));
 					const idea = await this.store.one('cs_ideas', { id: job.idea_id });
 					await this.notify.send('failed', `⚠️ ${handler.label} فشل: ${idea?.title}\nالسبب: ${reason}`, job.idea_id, `failed:${job.id}`);
 				}

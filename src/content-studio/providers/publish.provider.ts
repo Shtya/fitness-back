@@ -59,9 +59,12 @@ export class BufferProvider implements PublishProvider {
 	async publish(i: { platform: string; channelId: string; caption: string; assetId: string; coverMs: number; dueAt: Date | null; aiLabel: boolean }) {
 		const metadata = i.platform === 'tiktok' ? { tiktok: { isAiGenerated: i.aiLabel } } : i.platform === 'instagram' ? { instagram: { type: 'reel', shouldShareToFeed: true, isAiGenerated: i.aiLabel } } : { facebook: { type: 'reel' } };
 		const video: any = { id: i.assetId, ...(i.platform === 'facebook' ? {} : { metadata: { thumbnailOffset: i.coverMs } }) };
-		const r = await this.gql(`mutation Create($input: CreatePostInput!) { createPost(input: $input) { __typename ... on PostActionSuccess { post { id } } ... on MutationError { message } } }`, {
+		const send = () => this.gql(`mutation Create($input: CreatePostInput!) { createPost(input: $input) { __typename ... on PostActionSuccess { post { id } } ... on MutationError { message } } }`, {
 			input: { text: i.caption, channelId: i.channelId, schedulingType: 'automatic', aiAssisted: true, assets: [{ video }], metadata, ...(i.dueAt ? { mode: 'customScheduled', dueAt: i.dueAt.toISOString() } : { mode: 'shareNow' }) },
 		}, true);
+		let r = await send();
+		// Buffer's free plan has no chosen cover. A clear refusal about it is sent again without one.
+		if (r.createPost?.__typename === 'InvalidInputError' && video.metadata && /thumbnail|cover/i.test(r.createPost.message || '')) { delete video.metadata; r = await send(); }
 		const id = r.createPost?.post?.id;
 		if (!id) throw new ProviderError(NAME, `Buffer رفض البوست: ${String(r.createPost?.message || 'من غير سبب').slice(0, 250)}`, { uncertain: ['UnexpectedError', 'RestProxyError'].includes(r.createPost?.__typename) });
 		return id as string;

@@ -132,6 +132,11 @@ export class CsStore implements OnModuleInit {
 		if (isId(id)) await this.sql(`DELETE FROM ${this.table(table)} WHERE id = $1`, [id]);
 	}
 
+	/** What an agent was given and what came back, shown on the idea's page. Never holds a key. */
+	async agent(ideaId: string | null, agent: string | undefined, way: 'sent' | 'got' | 'failed', service: string, body: string) {
+		if (ideaId && agent) await this.insert('cs_agent_log', { idea_id: ideaId, agent, way, service, body: String(body || '').slice(0, 4000) });
+	}
+
 	/** Append-only history: who did what and when. Never holds a key or a waitlist contact. */
 	async audit(actor: Actor, action: string, target: string | null = null, details: any = null) {
 		await this.sql(`INSERT INTO cs_audit_log (actor, role, action, target, details) VALUES ($1, $2, $3, $4, $5::jsonb)`, [actor.name || actor.id, actor.role, action, target ? String(target).slice(0, 200) : null, details === null ? null : JSON.stringify(details)]);

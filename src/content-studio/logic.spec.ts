@@ -114,6 +114,7 @@ describe('Small tools', () => {
 	it('the migration file is the same as the schema in code, and only adds', () => {
 		const sql = readFileSync(join(__dirname, '../../migrations/20261228_content_studio.sql'), 'utf8').replace(/\r\n/g, '\n');
 		for (const s of CS_SCHEMA) expect(sql).toContain(`${s};`);
-		expect(sql).not.toMatch(/\b(DROP|TRUNCATE|ALTER|DELETE FROM)\b/);
+		// Adding a column to one of our own tables is the only change allowed.
+		expect(sql.replace(/ALTER TABLE cs_\w+ ADD COLUMN IF NOT EXISTS/g, '')).not.toMatch(/\b(DROP|TRUNCATE|ALTER|DELETE FROM)\b/);
 	});
 });

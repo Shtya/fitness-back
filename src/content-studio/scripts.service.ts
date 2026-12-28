@@ -6,7 +6,7 @@ import { SIMILAR, similarity, wordCount } from './cs.arabic';
 import { Facts, FlowService } from './flow.service';
 import { ClaudeProvider, data } from './providers/ai.provider';
 import { QuranService } from './quran.service';
-import { audioHash, check, Content, contentHash, ContentInput, Issue, normalize, Platform, seconds, sourceLabel, sourceOk, spokenText, strayQuran, visualHash } from './script.logic';
+import { audioHash, check, Content, contentHash, ContentInput, Issue, normalize, Platform, seconds, sourceGaps, sourceLabel, sourceOk, spokenText, strayQuran, visualHash } from './script.logic';
 import { SettingsService } from './settings.service';
 
 export const ACTIONS: Record<string, string> = {
@@ -28,6 +28,7 @@ export function captionFor(content: Content, platform: Platform, sources: Row[])
 export class ScriptsService {
 	constructor(private readonly store: CsStore, private readonly flow: FlowService, private readonly settings: SettingsService, private readonly ai: ClaudeProvider, private readonly quran: QuranService) {}
 
+	writer() { return this.ai.health().label; }
 	/** Once any platform has the video, the text is history. */
 	async locked(ideaId: string) { return (await this.store.sql(`SELECT 1 FROM cs_posts WHERE idea_id = $1 AND status IN ('published','sending','unknown') LIMIT 1`, [ideaId])).length > 0; }
 	async assertOpen(ideaId: string) { if (await this.locked(ideaId)) fail('published', 'الفيديو ده اتنشر أو بيتنشر دلوقتي، فماينفعش يتعدل. اعمل نسخة جديدة من صفحة الأداء.'); }
@@ -75,7 +76,8 @@ export class ScriptsService {
 		const f = await this.flow.facts(ideaId);
 		if (f.idea.archived_at) fail('archived', 'الفكرة مؤرشفة. رجّعها الأول.');
 		await this.assertOpen(ideaId);
-		const sources = f.sources.filter(sourceOk);
+		// The one-page flow writes a draft from complete sources; approving it still needs every source reviewed.
+		const sources = f.sources.filter(s => (f.idea.auto ? !sourceGaps(s).length : sourceOk(s)));
 		if (!sources.length || sources.length !== f.sources.length) fail('needs_source', 'الكتابة بتبدأ بعد ما كل المصادر المربوطة تتراجع. راجع المصادر الأول.', 422);
 		if (action !== 'write' && !f.content) fail('no_script', 'مفيش نص لسه. اكتب السكريبت الأول.');
 		const brand = await this.settings.get('brand');

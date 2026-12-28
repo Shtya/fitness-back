@@ -4,6 +4,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { z } from 'zod';
 import { CsError } from '../cs.errors';
 import { SettingsService } from '../settings.service';
+import { GeminiClient } from './gemini';
 import type { AIProvider } from './types';
 
 /** USD per million tokens (platform.claude.com pricing, December 2026). Unknown models count at the highest price. */
@@ -29,15 +30,22 @@ export const data = (label: string, value: any) => `<data name="${label}">\n${(t
 export class ClaudeProvider implements AIProvider {
 	private readonly logger = new Logger('ContentStudioAI');
 	private client: Anthropic | null = null;
-	constructor(private readonly settings: SettingsService) {}
+	constructor(private readonly settings: SettingsService, private readonly gemini: GeminiClient) {}
 
 	private key() { return this.settings.env('CONTENT_STUDIO_ANTHROPIC_API_KEY') || this.settings.env('ANTHROPIC_API_KEY'); }
 	private model() { return this.settings.env('CONTENT_STUDIO_AI_MODEL') || 'claude-opus-5-6'; }
 	private sdk() { return (this.client ||= new Anthropic({ apiKey: this.key(), timeout: 4 * 60_000, maxRetries: 2 })); }
 
-	health() { return { name: 'ai', label: 'Claude (كتابة النصوص)', live: Boolean(this.key()), keyName: 'CONTENT_STUDIO_ANTHROPIC_API_KEY', note: this.key() ? `الموديل: ${this.model()}` : 'بيكتب نصوص تجريبية من غير AI' }; }
+	/** The free writer comes first. A key made for the studio itself is a choice to use Claude. */
+	private free() { return this.gemini.live() && !this.settings.env('CONTENT_STUDIO_ANTHROPIC_API_KEY'); }
+
+	health() {
+		if (this.free()) return { name: 'ai', label: 'Gemini (البحث والكتابة)', live: true, keyName: 'GEMINI_API_KEY', note: `الموديل: ${this.gemini.textModel()}` };
+		return { name: 'ai', label: this.key() ? 'Claude (البحث والكتابة)' : 'البحث والكتابة', live: Boolean(this.key()), keyName: this.key() ? 'CONTENT_STUDIO_ANTHROPIC_API_KEY' : 'GEMINI_API_KEY', note: this.key() ? `الموديل: ${this.model()}` : 'بيكتب نصوص تجريبية من غير AI' };
+	}
 
 	async test() {
+		if (this.free()) return this.gemini.test();
 		if (!this.key()) return { ok: false, message: 'مفيش مفتاح على السيرفر. الكتابة شغالة تجريبي.' };
 		try {
 			await this.sdk().models.retrieve(this.model());
@@ -46,6 +54,7 @@ export class ClaudeProvider implements AIProvider {
 	}
 
 	async json<T extends z.ZodType>(input: { action: string; schema: T; system: string; prompt: string; demo: () => z.infer<T>; ideaId?: string | null }) {
+		if (this.free()) return this.freeJson(input);
 		if (!this.key()) {
 			await this.settings.assertRunning();
 			const value = input.schema.parse(input.demo()) as z.infer<T>;
@@ -74,6 +83,23 @@ export class ClaudeProvider implements AIProvider {
 					problem = result.error.issues.slice(0, 4).map(i => `${i.path.join('.')}: ${i.message}`).join('; ');
 				} catch { problem = 'the answer was not valid JSON'; }
 			}
+			this.logger.warn(`Answer for ${input.action} rejected: ${problem}`);
+			correction = `\n\nYour previous answer was rejected: ${problem}. Answer again and fix that.`;
+		}
+		throw new CsError('ai_bad_answer', 'رد المساعد طلع ناقص مرتين. جرّب تاني.', 502);
+	}
+
+	private async freeJson<T extends z.ZodType>(input: { action: string; schema: T; system: string; prompt: string; ideaId?: string | null }) {
+		const { schema } = betaZodOutputFormat(input.schema as any) as any;
+		let correction = '';
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const text = await this.settings.paid({ service: 'gemini', action: input.action, estimateUsd: 0, ideaId: input.ideaId }, async () => ({ result: await this.gemini.text(`${RULES}\n\n${input.system}\n\n${input.prompt}${correction}`, schema), usd: 0 }));
+			let problem = 'the answer was not valid JSON';
+			try {
+				const result = input.schema.safeParse(JSON.parse(text));
+				if (result.success) return { value: result.data as z.infer<T>, model: this.gemini.textModel(), demo: false };
+				problem = result.error.issues.slice(0, 4).map(i => `${i.path.join('.')}: ${i.message}`).join('; ');
+			} catch { /* asked again below */ }
 			this.logger.warn(`Answer for ${input.action} rejected: ${problem}`);
 			correction = `\n\nYour previous answer was rejected: ${problem}. Answer again and fix that.`;
 		}

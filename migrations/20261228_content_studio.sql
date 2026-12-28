@@ -90,4 +90,10 @@ CREATE TABLE IF NOT EXISTS cs_reports (id uuid PRIMARY KEY DEFAULT gen_random_uu
 
 CREATE TABLE IF NOT EXISTS cs_audit_log (id bigserial PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now(), actor text NOT NULL, role text, action text NOT NULL, target text, details jsonb);
 
+ALTER TABLE cs_ideas ADD COLUMN IF NOT EXISTS auto boolean NOT NULL DEFAULT false;
+
+CREATE TABLE IF NOT EXISTS cs_agent_log (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), idea_id uuid NOT NULL REFERENCES cs_ideas(id) ON DELETE CASCADE, agent text NOT NULL, way text NOT NULL CHECK (way IN ('sent','got','failed')), service text, body text NOT NULL);
+
+CREATE INDEX IF NOT EXISTS cs_agent_log_idea ON cs_agent_log (idea_id, created_at);
+
 COMMIT;
