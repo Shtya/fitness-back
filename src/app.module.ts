@@ -60,6 +60,7 @@ import { SiteInspectorModule } from './site-inspector/site-inspector.module';
 import { MarketingModule } from './marketing/marketing.module';
 import { ContentStudioModule } from './content-studio/content-studio.module';
 import { SmartDocumentModule } from './smart-document/smart-document.module';
+import { MapPlacesModule } from './map-places/map-places.module';
 
 @Module({
 	imports: [
@@ -134,6 +135,7 @@ import { SmartDocumentModule } from './smart-document/smart-document.module';
 		MarketingModule,
 		ContentStudioModule,
 		SmartDocumentModule,
+		MapPlacesModule,
 	],
 	controllers: [AppController],
 	providers: [AppService, QueryFailedErrorFilter],
