@@ -3,7 +3,8 @@ import { UserRole } from '../../entities/global.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guard/jwt-auth.guard';
 import { RolesGuard } from '../auth/guard/roles.guard';
-import { CreatePlaceDto, SetDoneDto, SetTripDto, UpdatePlaceDto } from './map-place.dto';
+import { expandMapLink } from './map-link';
+import { CreatePlaceDto, ExpandLinkDto, SetDoneDto, SetTripDto, UpdatePlaceDto } from './map-place.dto';
 import { MapPlacesService } from './map-places.service';
 
 @Controller('map-places')
@@ -20,6 +21,11 @@ export class MapPlacesController {
 	@Post()
 	create(@Req() req: any, @Body() dto: CreatePlaceDto) {
 		return this.places.create(req.user.id, dto);
+	}
+
+	@Post('expand')
+	async expand(@Body() dto: ExpandLinkDto) {
+		return { urls: await expandMapLink(dto.url) };
 	}
 
 	@Put('trip')

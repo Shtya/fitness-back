@@ -56,6 +56,10 @@ export class CreatePlaceDto {
 	color?: string;
 
 	@IsOptional()
+	@IsBoolean()
+	favorite?: boolean;
+
+	@IsOptional()
 	@Transform(trim)
 	@IsString()
 	@MaxLength(4000)
@@ -77,6 +81,12 @@ export class SetTripDto {
 	@ArrayUnique()
 	@IsUUID('4', { each: true })
 	ids: string[];
+}
+
+export class ExpandLinkDto {
+	@IsString()
+	@MaxLength(2000)
+	url: string;
 }
 
 export class SetDoneDto {

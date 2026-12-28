@@ -40,6 +40,10 @@ export class MapPlace {
 	@Column({ type: 'jsonb', default: () => "'[]'" })
 	rides: PlaceRide[];
 
+	/** Places he goes to all the time: they stand out on the map. */
+	@Column({ type: 'boolean', default: false })
+	favorite: boolean;
+
 	/** Position in today's trip; null when the place is only saved. */
 	@Column({ name: 'trip_order', type: 'int', nullable: true })
 	tripOrder: number | null;
