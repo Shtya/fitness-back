@@ -7,6 +7,8 @@ export const STAGES: Record<string, string> = {
 	idea: 'فكرة', needs_source: 'محتاج مصدر', ready: 'جاهز للكتابة', script_review: 'مراجعة النص', script_approved: 'نص معتمد', voice: 'صوت', video: 'فيديو',
 	video_review: 'مراجعة الفيديو', approved: 'معتمد', scheduled: 'مجدول', published: 'منشور', failed: 'فشل', archived: 'مؤرشف',
 };
+/** The label "made with AI" follows the voice, and what the owner said about a file they brought. */
+export const madeByAi = (f: { audio: Row | null }) => f.audio?.mode === 'ai' || Boolean(f.audio?.voice?.ai);
 export type Facts = { idea: Row; sources: Row[]; version: Row | null; content: Content | null; scriptApproval: Row | null; videoApproval: Row | null; audio: Row | null; video: Row | null; posts: Row[]; stage: string };
 
 /** The stage is worked out from facts in the database, so no request can jump over an approval. */
@@ -29,8 +31,15 @@ export class FlowService {
 		const content = (version?.content as Content) || null;
 		const hash = content ? contentHash(content, sources) : '';
 		const scriptApproval = approvals.find(a => a.kind === 'script' && a.version_id === version?.id && a.content_hash === hash) || null;
-		const audio = content ? await this.store.one('cs_audio', { idea_id: ideaId, spoken_hash: audioHash(content) }) : null;
-		const video = audio ? await this.store.one('cs_videos', { idea_id: ideaId, audio_id: audio.id, visual_hash: visualHash(content, sources) }) : null;
+		// A finished video from outside belongs to the idea itself, whatever its caption or sources become.
+		let audio: Row | null = null, video: Row | null = null;
+		if (idea.own === 'video') {
+			video = await this.store.one('cs_videos', { idea_id: ideaId });
+			if (video) audio = await this.store.one('cs_audio', { id: video.audio_id });
+		} else if (content) {
+			audio = await this.store.one('cs_audio', { idea_id: ideaId, spoken_hash: audioHash(content) });
+			if (audio) video = await this.store.one('cs_videos', { idea_id: ideaId, audio_id: audio.id, visual_hash: visualHash(content, sources) });
+		}
 		const videoApproval = video?.status === 'ready' ? approvals.find(a => a.kind === 'video' && a.video_id === video.id && a.content_hash === video.file_hash) || null : null;
 		const facts: Facts = { idea, sources, version, content, scriptApproval, videoApproval, audio, video, posts, stage: '' };
 		facts.stage = this.stage(facts);
@@ -42,7 +51,8 @@ export class FlowService {
 		const live = posts.filter(p => p.status !== 'cancelled');
 		if (live.length && live.every(p => p.status === 'published')) return 'published';
 		if (idea.failure) return 'failed';
-		const sourced = sources.length > 0 && sources.every(sourceOk);
+		const sourced = (sources.length > 0 || Boolean(idea.own)) && sources.every(sourceOk);
+		if (idea.own === 'video' && version && (!sourced || !scriptApproval || !videoApproval)) return 'video_review';
 		if (!version) return sourced ? 'ready' : sources.length || idea.wants_source ? 'needs_source' : 'idea';
 		// In the one-page flow the sources are reviewed together with the text.
 		if (!sourced) return idea.auto && sources.length && sources.every(s => !sourceGaps(s).length) ? 'script_review' : 'needs_source';
@@ -75,7 +85,7 @@ export class FlowService {
 		const f = await this.facts(ideaId);
 		if (f.idea.archived_at) fail('archived', 'الفكرة مؤرشفة. رجّعها الأول.');
 		const bad = f.sources.find(s => !sourceOk(s));
-		if (!f.sources.length || bad) fail('needs_source', bad ? `المصدر "${bad.title}" لسه ماتراجعش${sourceGaps(bad).length ? ` (ناقص ${sourceGaps(bad).join('، ')})` : ''}.` : 'مفيش مصدر متراجع مربوط بالفكرة.');
+		if ((!f.sources.length && !f.idea.own) || bad) fail('needs_source', bad ? `المصدر "${bad.title}" لسه ماتراجعش${sourceGaps(bad).length ? ` (ناقص ${sourceGaps(bad).join('، ')})` : ''}.` : 'مفيش مصدر متراجع مربوط بالفكرة.');
 		if (!f.scriptApproval) fail('script_not_approved', 'النص مش معتمد. لازم موافقتك على النص الأول.');
 		if (!f.videoApproval) fail('video_not_approved', 'الفيديو النهائي مش معتمد. لازم موافقتك على الفيديو الأول.');
 		if (videoId && f.video?.id !== videoId) fail('video_changed', 'الفيديو اتغير بعد الجدولة. راجعه ووافق عليه تاني.');

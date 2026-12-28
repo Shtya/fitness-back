@@ -7,7 +7,7 @@ export const TABLES = [
 	'cs_settings', 'cs_prompt_versions', 'cs_series', 'cs_ideas', 'cs_sources', 'cs_idea_sources', 'cs_script_versions', 'cs_approvals',
 	'cs_media', 'cs_pronunciations', 'cs_voice_cache', 'cs_audio', 'cs_videos', 'cs_posts', 'cs_post_metrics', 'cs_jobs', 'cs_costs',
 	'cs_notifications', 'cs_occasions', 'cs_hooks', 'cs_questions', 'cs_suppliers', 'cs_samples', 'cs_launch_tasks', 'cs_waitlist',
-	'cs_waitlist_visits', 'cs_reports', 'cs_audit_log', 'cs_agent_log',
+	'cs_waitlist_visits', 'cs_reports', 'cs_audit_log', 'cs_agent_log', 'cs_keys',
 ] as const;
 export type CsTable = (typeof TABLES)[number];
 
@@ -69,4 +69,11 @@ export const CS_SCHEMA: string[] = [
 	`ALTER TABLE cs_ideas ADD COLUMN IF NOT EXISTS auto boolean NOT NULL DEFAULT false`,
 	`CREATE TABLE IF NOT EXISTS cs_agent_log (${base}, idea_id uuid NOT NULL REFERENCES cs_ideas(id) ON DELETE CASCADE, agent text NOT NULL, way text NOT NULL CHECK (way IN ('sent','got','failed')), service text, body text NOT NULL)`,
 	`CREATE INDEX IF NOT EXISTS cs_agent_log_idea ON cs_agent_log (idea_id, created_at)`,
+	// Keys typed on the page: encrypted, never sent back, never part of a backup.
+	`CREATE TABLE IF NOT EXISTS cs_keys (name text PRIMARY KEY, sealed text NOT NULL, saved_by text, updated_at timestamptz NOT NULL DEFAULT now())`,
+	// Content the owner brings: 'text' written by them, or a finished 'video'.
+	`ALTER TABLE cs_ideas ADD COLUMN IF NOT EXISTS own text`,
+	// Which connection posts it by itself, and whether the daily queue chose its day.
+	`ALTER TABLE cs_posts ADD COLUMN IF NOT EXISTS via text NOT NULL DEFAULT 'buffer'`,
+	`ALTER TABLE cs_posts ADD COLUMN IF NOT EXISTS queued boolean NOT NULL DEFAULT false`,
 ];

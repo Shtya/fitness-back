@@ -96,4 +96,12 @@ CREATE TABLE IF NOT EXISTS cs_agent_log (id uuid PRIMARY KEY DEFAULT gen_random_
 
 CREATE INDEX IF NOT EXISTS cs_agent_log_idea ON cs_agent_log (idea_id, created_at);
 
+CREATE TABLE IF NOT EXISTS cs_keys (name text PRIMARY KEY, sealed text NOT NULL, saved_by text, updated_at timestamptz NOT NULL DEFAULT now());
+
+ALTER TABLE cs_ideas ADD COLUMN IF NOT EXISTS own text;
+
+ALTER TABLE cs_posts ADD COLUMN IF NOT EXISTS via text NOT NULL DEFAULT 'buffer';
+
+ALTER TABLE cs_posts ADD COLUMN IF NOT EXISTS queued boolean NOT NULL DEFAULT false;
+
 COMMIT;

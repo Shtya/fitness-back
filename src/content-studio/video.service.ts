@@ -45,15 +45,16 @@ export class VideoService implements OnModuleInit {
 		return video;
 	}
 
-	private async current(ideaId: string) {
+	private async current(ideaId: string, build = false) {
 		const f = await this.flow.facts(ideaId);
 		if (!f.video) return fail('no_video', 'ابدأ تركيب الفيديو الأول.');
+		if (build && f.idea.own === 'video') fail('own_video', 'ده فيديو جاهز من عندك. لو عايز تغيره ارفع ملف جديد.');
 		return f as Facts & { video: Row };
 	}
 
 	async edit(actor: Actor, ideaId: string, body: unknown) {
 		const p = parse(z.object({ template: template.optional(), variant: z.number().int().min(0).max(2).optional(), coverMs: z.number().int().min(0).max(180_000).optional(), scene: z.object({ sceneId: z.string().max(40), mediaId: z.string().uuid().nullish(), recitationId: z.string().uuid().nullish() }).optional() }), body);
-		const f = await this.current(ideaId);
+		const f = await this.current(ideaId, true);
 		if (await this.store.one('cs_posts', { idea_id: ideaId, status: ['published', 'sending', 'unknown'] })) fail('published', 'الفيديو ده اتنشر، فماينفعش يتعدل.');
 		if (['queued', 'rendering'].includes(f.video.status)) fail('rendering', 'الفيديو بيتركّب دلوقتي. استنى يخلص أو وقّفه الأول.');
 		const patch: Row = { template: p.template, variant: p.variant, cover_ms: p.coverMs, status: 'draft', preview: null };
@@ -92,8 +93,9 @@ export class VideoService implements OnModuleInit {
 	async detail(ideaId: string) {
 		const f = await this.flow.facts(ideaId);
 		if (!f.video) return { video: null, templates: TEMPLATES };
-		const { timeline, demo } = await this.plan(f as any);
 		const { file, cover, preview, ...video } = f.video;
+		if (f.idea.own === 'video') return { templates: TEMPLATES, own: true, approved: Boolean(f.videoApproval), approval: f.videoApproval, demo: false, video: { ...video, hasFile: this.files.exists(file), hasPreview: false, hasCover: this.files.exists(cover) }, seconds: Math.round(video.duration_ms / 1000), scenes: [] };
+		const { timeline, demo } = await this.plan(f as any);
 		const media = await this.store.find('cs_media', { id: (f.video.scenes as SceneChoice[]).flatMap(s => [s.mediaId, s.recitationId]).filter(Boolean) });
 		const uses = await this.media.uses();
 		return {
@@ -104,7 +106,7 @@ export class VideoService implements OnModuleInit {
 	}
 
 	async still(ideaId: string, sceneId: string) {
-		const { timeline, look } = await this.plan(await this.current(ideaId));
+		const { timeline, look } = await this.plan(await this.current(ideaId, true));
 		const index = timeline.scenes.findIndex(s => s.id === sceneId);
 		if (index < 0) fail('not_found', 'المشهد ده مش موجود.', 404);
 		return this.renderer.still({ scene: timeline.scenes[index], look, index, total: timeline.scenes.length });
@@ -112,7 +114,7 @@ export class VideoService implements OnModuleInit {
 
 	async start(actor: Actor, ideaId: string, kind: 'render' | 'preview' | 'automedia') {
 		await this.settings.assertRunning();
-		const f = await this.current(ideaId);
+		const f = await this.current(ideaId, true);
 		if (!f.scriptApproval) fail('script_not_approved', 'النص مش معتمد.');
 		if (kind === 'render') {
 			if (['queued', 'rendering'].includes(f.video.status) && (await this.store.one('cs_jobs', { ref_id: f.video.id, kind, status: ['queued', 'running'] }))) fail('rendering', 'الفيديو بيتركّب دلوقتي.');
@@ -187,7 +189,7 @@ export class VideoService implements OnModuleInit {
 	async approve(actor: Actor, ideaId: string, body: unknown) {
 		const { videoId } = parse(z.object({ videoId: z.string().uuid() }), body);
 		const f = await this.current(ideaId);
-		if (!f.sources.length || !f.sources.every(sourceOk)) fail('needs_source', 'في مصدر لسه ماتراجعش.', 422);
+		if ((!f.sources.length && !f.idea.own) || !f.sources.every(sourceOk)) fail('needs_source', 'في مصدر لسه ماتراجعش.', 422);
 		if (!f.scriptApproval) fail('script_not_approved', 'لازم توافق على النص قبل الفيديو.');
 		if (f.video.id !== videoId) fail('stale', 'الفيديو اتغير بعد ما فتحته. حدّث الصفحة وشوف آخر نسخة.');
 		if (f.video.status !== 'ready' || !this.files.exists(f.video.file)) fail('not_ready', 'الفيديو النهائي لسه ماخلصش تركيب. المعاينة السريعة ماينفعش تتوافق عليها.');

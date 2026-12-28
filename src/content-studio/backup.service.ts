@@ -19,10 +19,10 @@ export class BackupService {
 	private readonly logger = new Logger('ContentStudioBackup');
 	constructor(private readonly store: CsStore, private readonly files: FilesService) {}
 
-	/** Every studio table as JSON, a page at a time. API keys are never in the database, so they are never here. */
+	/** Every studio table as JSON, a page at a time. The table of saved keys is left out. */
 	private async *json() {
 		yield `{"app":"content-studio","made_at":${JSON.stringify(new Date().toISOString())},"tables":{`;
-		for (const [i, t] of TABLES.entries()) {
+		for (const [i, t] of TABLES.filter(x => x !== 'cs_keys').entries()) {
 			yield `${i ? ',' : ''}\n${JSON.stringify(t)}:[`;
 			for (let at = 0; ; at += 500) {
 				const rows = await this.store.sql(`SELECT * FROM ${t} ORDER BY 1 LIMIT 500 OFFSET ${at}`);

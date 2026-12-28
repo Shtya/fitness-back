@@ -8,6 +8,9 @@ import { IdeasService } from './ideas.service';
 import { JobsService } from './jobs.service';
 import { NotifyService } from './notify.service';
 import { ClaudeProvider } from './providers/ai.provider';
+import { KEYS } from './keys';
+import { GeminiClient } from './providers/gemini';
+import { MetaProvider } from './providers/meta.provider';
 import { MediaProviders } from './providers/media.provider';
 import { BufferProvider } from './providers/publish.provider';
 import { LocalRenderProvider } from './providers/render.provider';
@@ -20,7 +23,7 @@ import { SettingsService } from './settings.service';
 export class StudioService {
 	constructor(
 		private readonly store: CsStore, private readonly settings: SettingsService, private readonly ideas: IdeasService, private readonly flow: FlowService, private readonly jobs: JobsService, private readonly publish: PublishService, private readonly notify: NotifyService,
-		private readonly ai: ClaudeProvider, private readonly voice: ElevenLabsProvider, private readonly media: MediaProviders, private readonly buffer: BufferProvider, private readonly renderer: LocalRenderProvider,
+		private readonly ai: ClaudeProvider, private readonly voice: ElevenLabsProvider, private readonly media: MediaProviders, private readonly buffer: BufferProvider, private readonly renderer: LocalRenderProvider, private readonly gemini: GeminiClient, private readonly meta: MetaProvider,
 	) {}
 
 	async home() {
@@ -64,13 +67,51 @@ export class StudioService {
 	}
 
 	/* ---------- Services and the stop button ---------- */
-	health() { return [this.ai.health(), this.voice.health(), ...this.media.all().map(p => p.health()), this.buffer.health(), this.renderer.health(), this.notify.health()]; }
+	health() { return [this.ai.health(), this.voice.health(), ...this.media.all().map(p => p.health()), this.meta.health(), this.buffer.health(), this.renderer.health(), this.notify.health()]; }
 	async test(actor: Actor, name: string) {
-		const all: Record<string, { test: () => Promise<{ ok: boolean; message: string }> }> = { [this.ai.health().name]: this.ai, [this.voice.health().name]: this.voice, [this.buffer.health().name]: this.buffer, [this.renderer.health().name]: this.renderer, [this.notify.health().name]: this.notify, ...Object.fromEntries(this.media.all().map(p => [p.health().name, p])) };
-		if (!Object.prototype.hasOwnProperty.call(all, name)) return fail('bad_service', 'الخدمة دي مش موجودة.', 404);
-		const result = await all[name].test().catch((e: any) => ({ ok: false, message: e?.getResponse?.()?.message || (e?.service ? e.message : 'الاختبار فشل.') }));
+		const result = await this.check(name);
 		await this.store.audit(actor, 'service.test', name, { ok: result.ok });
 		return result;
+	}
+	private async check(name: string): Promise<{ ok: boolean; message: string }> {
+		const all: Record<string, { test: () => Promise<{ ok: boolean; message: string }> }> = { [this.ai.health().name]: this.ai, [this.voice.health().name]: this.voice, [this.buffer.health().name]: this.buffer, [this.renderer.health().name]: this.renderer, gemini: this.gemini, meta: this.meta, [this.notify.health().name]: this.notify, ...Object.fromEntries(this.media.all().map(p => [p.health().name, p])) };
+		if (!Object.prototype.hasOwnProperty.call(all, name)) return fail('bad_service', 'الخدمة دي مش موجودة.', 404);
+		return all[name].test().catch((e: any) => ({ ok: false, message: e?.getResponse?.()?.message || (e?.service ? e.message : 'الاختبار فشل.') }));
+	}
+
+	/* ---------- Keys typed on the page ---------- */
+	/** Which ones are there and where they came from. A saved value is never sent back. */
+	async keys() {
+		const rows = await this.settings.keyRows();
+		return Object.entries(KEYS).map(([name, k]) => {
+			const row = rows.find(r => r.name === k.env), open = Boolean(this.settings.savedKey(k.env));
+			const from = open ? 'page' : this.settings.env(k.env) || (k.also && this.settings.env(k.also)) ? 'server' : null;
+			return { name, from, savedAt: open ? row?.updated_at : null, broken: Boolean(row) && !open, account: name === 'meta' && from ? { page: this.meta.account('facebook'), instagram: this.meta.can('instagram') ? this.meta.account('instagram') : null } : null };
+		});
+	}
+	async saveKey(actor: Actor, name: string, body: unknown) {
+		const k = Object.prototype.hasOwnProperty.call(KEYS, name) ? KEYS[name] : fail('bad_key', 'الخدمة دي مش موجودة.', 404);
+		const f = parse(z.object({ value: z.string().trim().min(3).max(1000).regex(/^[\x21-\x7e]+$/), pageId: z.string().regex(/^\d{3,30}$/).nullish() }), body);
+		let result: { ok: boolean; message: string; pages?: { id: string; name: string }[] };
+		if (name === 'meta') {
+			const pages = await this.meta.pages(f.value);
+			if (!pages.length) fail('no_pages', 'التوكن ده مالوش صفحة بصلاحية النشر. اختار الصفحة وانت بتعمل التوكن، ومعاها pages_show_list وpages_read_engagement وpages_manage_posts.', 422);
+			const page = f.pageId ? pages.find(p => p.id === f.pageId) : pages.length === 1 ? pages[0] : null;
+			if (!page) return { ok: false, message: 'التوكن سليم وعليه أكتر من صفحة. اختار صفحة النشر.', pages: pages.map(p => ({ id: p.id, name: p.name })) };
+			await this.settings.setKeys(actor, { CONTENT_STUDIO_META_TOKEN: page.token, CONTENT_STUDIO_META_PAGE_ID: page.id, CONTENT_STUDIO_META_PAGE_NAME: page.name, CONTENT_STUDIO_META_IG_ID: page.ig?.id || null, CONTENT_STUDIO_META_IG_NAME: page.ig?.username || null });
+			result = { ok: true, message: this.meta.health().note };
+		} else {
+			await this.settings.setKeys(actor, { [k.env]: f.value });
+			result = k.test ? await this.check(k.test) : { ok: true, message: 'اتحفظ.' };
+		}
+		await this.store.audit(actor, 'key.save', name, { ok: result.ok });
+		return result;
+	}
+	async removeKey(actor: Actor, name: string) {
+		const k = Object.prototype.hasOwnProperty.call(KEYS, name) ? KEYS[name] : fail('bad_key', 'الخدمة دي مش موجودة.', 404);
+		await this.settings.setKeys(actor, { [k.env]: null, ...(name === 'meta' ? { CONTENT_STUDIO_META_PAGE_ID: null, CONTENT_STUDIO_META_PAGE_NAME: null, CONTENT_STUDIO_META_IG_ID: null, CONTENT_STUDIO_META_IG_NAME: null } : {}) });
+		await this.store.audit(actor, 'key.remove', name);
+		return this.keys();
 	}
 
 	async setEmergency(actor: Actor, body: unknown) {
