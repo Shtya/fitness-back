@@ -323,6 +323,11 @@ export class StartMetaBulkDto {
 	@Min(1)
 	@Max(60)
 	rateLimitPerMinute?: number;
+
+	/** Category every customer this campaign reaches is added to. */
+	@IsOptional()
+	@IsUUID()
+	labelId?: string;
 }
 
 export class OpenLeadConversationDto {

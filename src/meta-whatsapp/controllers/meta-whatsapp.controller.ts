@@ -5,6 +5,7 @@ import {
 	Delete,
 	Get,
 	Param,
+	ParseUUIDPipe,
 	Post,
 	Put,
 	Query,
@@ -198,8 +199,9 @@ export class MetaWhatsAppController {
 		@Query('q') q?: string,
 		@Query('limit') limit?: string,
 		@Query('filter') filter?: string,
+		@Query('label', new ParseUUIDPipe({ optional: true })) label?: string,
 	) {
-		return this.conversations.list(this.uid(req), q, limit ? Number(limit) : 50, filter);
+		return this.conversations.list(this.uid(req), q, limit ? Number(limit) : 50, filter, label);
 	}
 
 	@Get('conversations/counts')
