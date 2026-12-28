@@ -6,9 +6,8 @@ import {
 	ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { MoreThanOrEqual, Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
-import { RedisService } from '../redis/redis.service';
 import {
 	FitnessLead,
 	FitnessLeadsJob,
@@ -22,15 +21,15 @@ import {
 	FITNESS_COUNTRIES,
 	FitnessCountryKey,
 } from './fitness-leads.config';
+import { CITY_AREAS } from './fitness-cities';
 import { FitnessLeadsCredentialsService } from './fitness-leads-credentials.service';
-import { FitnessGooglePlacesService } from './fitness-google-places.service';
+import { FitnessGooglePlacesService, GooglePlacesError } from './fitness-google-places.service';
 import { FitnessOsmService } from './fitness-osm.service';
 import { FitnessWebsiteEnrichService } from './fitness-website-enrich.service';
 import { AiFreeService } from '../ai-free/ai-free.service';
 import {
 	classifyBusinessType,
 	classifyEmailType,
-	dedupePlaces,
 	extractCityFromAddress,
 	extractNeighborhood,
 	extractWhatsAppFromPhone,
@@ -38,11 +37,12 @@ import {
 	getVerificationStatus,
 	sleep,
 } from './fitness-leads.utils';
+import { inParallel, MAX_PLACES_LIMIT, PAGES_PER_QUERY, PlaceCollector, searchPlan } from './lead-search';
 
 @Injectable()
 export class FitnessLeadsService {
 	private readonly logger = new Logger(FitnessLeadsService.name);
-	private readonly memory = new Map<string, any>();
+	private readonly googleBackoffMs = 15_000;
 
 	constructor(
 		@InjectRepository(FitnessLeadsJob)
@@ -54,7 +54,6 @@ export class FitnessLeadsService {
 		private readonly osm: FitnessOsmService,
 		private readonly websiteEnrich: FitnessWebsiteEnrichService,
 		private readonly aiFree: AiFreeService,
-		private readonly redis: RedisService,
 	) {}
 
 	options() {
@@ -63,12 +62,16 @@ export class FitnessLeadsService {
 				key,
 				...value,
 				cities: FITNESS_CITIES[key as FitnessCountryKey],
+				/** How many districts a city is searched by after the city itself. */
+				areas: Object.fromEntries(FITNESS_CITIES[key as FitnessCountryKey].map(city => [city, CITY_AREAS[city]?.length || 0])),
 			})),
 			categories: FITNESS_CATEGORIES,
 			defaults: {
 				enrichWebsites: true,
 				useOsm: true,
 				maxPlaces: 40,
+				pagesPerQuery: PAGES_PER_QUERY,
+				maxPlacesLimit: MAX_PLACES_LIMIT,
 			},
 		};
 	}
@@ -161,8 +164,9 @@ Rules:
 		}
 
 		const known = FITNESS_CITIES[countryKey] || [];
-		const cities =
-			dto.cities?.length > 0
+		const cities = dto.allCities
+			? known
+			: dto.cities?.length > 0
 				? [
 						...new Set(
 							dto.cities
@@ -202,6 +206,7 @@ Rules:
 			userId: userId || null,
 			countryKey,
 			cities,
+			allCities: Boolean(dto.allCities),
 			categories,
 			enrichWebsites: dto.enrichWebsites !== false,
 			useOsm: dto.useOsm !== false,
@@ -210,9 +215,9 @@ Rules:
 			currentStep: steps[0].id,
 			steps,
 			leadsCount: 0,
+			googleRequests: 0,
 		});
 		await this.jobRepo.save(job);
-		await this.cacheJob(job);
 
 		setImmediate(() => {
 			this.runJob(job.id, apiKey).catch(err =>
@@ -223,14 +228,15 @@ Rules:
 		return this.toClient(job, []);
 	}
 
-	async getJob(jobId: string, userId?: string) {
+	/** With `since`, only the leads added or changed after that moment, so following a search of thousands stays light. */
+	async getJob(jobId: string, userId?: string, since?: string) {
 		const job = await this.jobRepo.findOne({ where: { id: jobId } });
 		if (!job) throw new NotFoundException('Job not found');
 		if (userId && job.userId && job.userId !== userId) throw new NotFoundException('Job not found');
 
 		// Job process died / hung during enrich — recover so UI does not spin forever.
 		if (
-			job.status === FitnessLeadsJobStatus.RUNNING &&
+			[FitnessLeadsJobStatus.QUEUED, FitnessLeadsJobStatus.RUNNING].includes(job.status) &&
 			this.isJobStale(job)
 		) {
 			const savedCount = await this.leadRepo.count({ where: { jobId } });
@@ -241,38 +247,24 @@ Rules:
 			job.status = FitnessLeadsJobStatus.FAILED;
 			job.errorMessage =
 				job.errorMessage ||
-				'Job stalled during enrichment (no new progress). Try again with Enrich websites off, or lower max places.';
+				'The search was interrupted before it found anything. Start it again.';
 			job.finishedAt = new Date();
 			await this.jobRepo.save(job);
-			await this.redis.del(`fitness-leads:job:${jobId}`).catch(() => null);
 		}
 
-		const cached = await this.redis.get<any>(`fitness-leads:job:${jobId}`);
-		if (
-			cached &&
-			cached.status === job.status &&
-			cached.progressPercent === job.progressPercent &&
-			cached.leadsCount === job.leadsCount
-		) {
-			if (userId && cached.userId && cached.userId !== userId) {
-				throw new NotFoundException('Job not found');
-			}
-			return cached;
-		}
+		const from = since ? new Date(since) : null;
+		if (from && Number.isNaN(from.getTime())) throw new BadRequestException('Invalid since');
 		const leads = await this.leadRepo.find({
-			where: { jobId },
+			where: { jobId, ...(from ? { updatedAt: MoreThanOrEqual(from) } : {}) },
 			order: { createdAt: 'DESC' },
-			take: 2000,
 		});
-		const payload = this.toClient(job, leads);
-		await this.redis.set(`fitness-leads:job:${jobId}`, payload, 60 * 60 * 6);
-		return payload;
+		return this.toClient(job, leads);
 	}
 
 	private isJobStale(job: FitnessLeadsJob) {
 		const updated = job.updatedAt ? new Date(job.updatedAt).getTime() : 0;
 		if (!updated) return false;
-		// Enrich often pauses >30s on bad sites; treat >3 min with no DB update as stuck.
+		// A running search writes at least every 45 seconds.
 		return Date.now() - updated > 180_000;
 	}
 
@@ -302,6 +294,7 @@ Rules:
 				status: job.status,
 				countryKey: job.countryKey,
 				cities: job.cities || [],
+				allCities: job.allCities,
 				categories: job.categories || [],
 				leadsCount: job.leadsCount || 0,
 				progressPercent: job.progressPercent || 0,
@@ -327,8 +320,7 @@ Rules:
 			throw new NotFoundException('Job not found');
 		}
 		job.isFavorite = Boolean(isFavorite);
-		await this.jobRepo.save(job);
-		await this.redis.del(`fitness-leads:job:${jobId}`).catch(() => null);
+		await this.jobRepo.update({ id: jobId }, { isFavorite: job.isFavorite });
 		return { jobId: job.id, isFavorite: job.isFavorite };
 	}
 
@@ -338,350 +330,302 @@ Rules:
 		if (userId && job.userId && job.userId !== userId) {
 			throw new NotFoundException('Job not found');
 		}
-		await this.leadRepo.delete({ jobId });
 		await this.jobRepo.delete({ id: jobId });
-		await this.redis.del(`fitness-leads:job:${jobId}`).catch(() => null);
+		await this.leadRepo.delete({ jobId });
 		return { ok: true, jobId };
 	}
 
-	/** Mark a failed/interrupted job as done when leads were already saved. */
-	async finalizeJob(jobId: string, userId?: string) {
+	/** Ends a running search and keeps what it found. The worker notices on its next write and leaves. */
+	async stopJob(jobId: string, userId?: string) {
 		const job = await this.jobRepo.findOne({ where: { id: jobId } });
-		if (!job) throw new NotFoundException('Job not found');
-		if (userId && job.userId && job.userId !== userId) {
-			throw new NotFoundException('Job not found');
+		if (!job || (userId && job.userId && job.userId !== userId)) throw new NotFoundException('Job not found');
+		if ([FitnessLeadsJobStatus.QUEUED, FitnessLeadsJobStatus.RUNNING].includes(job.status)) {
+			await this.closeJob(job, { stoppedByUser: true, errorMessage: null });
 		}
-		const savedCount = await this.leadRepo.count({ where: { jobId } });
-		if (!savedCount) {
-			throw new BadRequestException('No leads to finalize for this job');
-		}
-		const savedLeads = await this.leadRepo.find({
-			where: { jobId },
-			order: { createdAt: 'ASC' },
-			take: 2000,
-		});
-		job.status = FitnessLeadsJobStatus.DONE;
-		job.progressPercent = 100;
-		job.currentStep = 'done';
-		job.finishedAt = new Date();
-		job.leadsCount = savedCount;
-		if (!job.errorMessage) {
-			job.errorMessage = 'Finalized with partial results after an interruption.';
-		}
-		job.steps = (job.steps || []).map((s: any) => {
-			if (['enrich_websites', 'save'].includes(s.id) && s.status !== 'done' && s.status !== 'skipped') {
-				return {
-					...s,
-					status: 'done',
-					message: s.id === 'save' ? 'Saved partial' : `${savedCount} leads (finalized)`,
-					finishedAt: new Date().toISOString(),
-				};
-			}
-			return s;
-		});
-		await this.jobRepo.save(job);
-		await this.cacheJob(job, savedLeads);
-		return this.toClient(job, savedLeads);
+		return this.getJob(jobId, userId);
 	}
 
+	/** Keeps the results of a search that failed or was interrupted. */
+	async finalizeJob(jobId: string, userId?: string) {
+		const job = await this.jobRepo.findOne({ where: { id: jobId } });
+		if (!job || (userId && job.userId && job.userId !== userId)) throw new NotFoundException('Job not found');
+		if (!(await this.leadRepo.count({ where: { jobId } }))) {
+			throw new BadRequestException('No leads to finalize for this job');
+		}
+		await this.closeJob(job, {
+			errorMessage: job.errorMessage || 'Finalized with partial results after an interruption.',
+		});
+		return this.getJob(jobId, userId);
+	}
+
+	private async closeJob(job: FitnessLeadsJob, patch: Partial<FitnessLeadsJob>) {
+		const finishedAt = new Date();
+		await this.jobRepo.update(
+			{ id: job.id },
+			{
+				...patch,
+				status: FitnessLeadsJobStatus.DONE,
+				progressPercent: 100,
+				currentStep: 'done',
+				finishedAt,
+				leadsCount: await this.leadRepo.count({ where: { jobId: job.id } }),
+				steps: (job.steps || []).map((step: any) =>
+					['done', 'skipped'].includes(step.status)
+						? step
+						: { ...step, status: step.status === 'running' ? 'done' : 'skipped', finishedAt: finishedAt.toISOString() },
+				) as any,
+			},
+		);
+	}
+
+	/**
+	 * Searches, saving each business the moment it is found, then visits the websites.
+	 * Every write goes through `persist`, which only touches a search that is still running: once the
+	 * user stops or deletes it, the next write says so and the worker leaves.
+	 */
 	private async runJob(jobId: string, apiKey: string) {
 		const job = await this.jobRepo.findOne({ where: { id: jobId } });
 		if (!job) return;
 		job.status = FitnessLeadsJobStatus.RUNNING;
-		await this.saveJob(job, 5, 'places_search');
+		await this.jobRepo.update({ id: jobId, status: FitnessLeadsJobStatus.QUEUED }, { status: job.status });
 
-		const country = FITNESS_COUNTRIES[job.countryKey as FitnessCountryKey];
-		const knownCities = FITNESS_CITIES[job.countryKey as FitnessCountryKey] || [];
+		// A slow directory must not look like a dead search.
+		const heartbeat = setInterval(() => {
+			this.persist(job).catch(() => undefined);
+		}, 45_000);
+		const found = new PlaceCollector(job.maxPlaces);
+		const withSites: FitnessLead[] = [];
+		let problem: string | null = null;
 
 		try {
-			await this.setStep(job, 'places_search', 'running');
-			let places: any[] = [];
-			for (const city of job.cities) {
-				for (const category of job.categories) {
-					const query = `${category} in ${city}, ${country.name}`;
-					const batch = await this.places.textSearch(apiKey, query, country.code, 1);
-					places.push(...batch);
-					await sleep(900);
-					if (places.length >= job.maxPlaces * 2) break;
-				}
-				const coords = FITNESS_CITY_COORDS[job.countryKey as FitnessCountryKey]?.[city];
-				if (coords) {
-					const nearby = await this.places.nearbyGridSearch(
-						apiKey,
-						coords.lat,
-						coords.lng,
-						3,
-						4,
-					);
-					places.push(...nearby);
-				}
-				if (places.length >= job.maxPlaces * 2) break;
-			}
-			places = dedupePlaces(places).slice(0, job.maxPlaces);
-			await this.setStep(job, 'places_search', 'done', `${places.length} places`);
-			await this.saveJob(job, 35, 'osm_search');
+			this.mark(job, 'places_search', 'running');
+			if (!(await this.persist(job))) return;
+			const google = await this.searchGoogle(job, apiKey, found, withSites);
+			if (google === 'stopped') return;
+			problem = google.problem;
+			this.mark(job, 'places_search', problem && !found.count ? 'failed' : 'done', String(found.count));
 
-			await this.setStep(job, 'osm_search', job.useOsm ? 'running' : 'skipped');
-			if (job.useOsm) {
-				for (const city of job.cities) {
-					const coords = FITNESS_CITY_COORDS[job.countryKey as FitnessCountryKey]?.[city];
-					if (!coords) continue;
-					const osmPlaces = await this.osm.search(coords.lat, coords.lng, city);
-					places.push(...osmPlaces);
-					await sleep(700);
-				}
-				places = dedupePlaces(places).slice(0, job.maxPlaces);
-				await this.setStep(job, 'osm_search', 'done', `${places.length} after OSM`);
+			if (job.useOsm && !found.full) {
+				this.mark(job, 'osm_search', 'running');
+				job.progressPercent = 70;
+				if (!(await this.persist(job))) return;
+				if (!(await this.searchOsm(job, found, withSites))) return;
+				this.mark(job, 'osm_search', 'done', String(found.count));
+			} else {
+				this.mark(job, 'osm_search', 'skipped');
 			}
-			await this.saveJob(job, 50, 'enrich_websites');
 
-			await this.setStep(job, 'enrich_websites', job.enrichWebsites ? 'running' : 'skipped');
-			const leads: FitnessLead[] = [];
-			let enrichFailures = 0;
-			for (let i = 0; i < places.length; i++) {
-				const latest = await this.jobRepo.findOne({
-					where: { id: jobId },
-					select: ['id', 'status'] as any,
+			if (job.enrichWebsites && withSites.length) {
+				this.mark(job, 'enrich_websites', 'running');
+				if (!(await this.persist(job))) return;
+				let visited = 0;
+				const finished = await inParallel(withSites, 5, async lead => {
+					await this.enrichLead(lead);
+					visited += 1;
+					job.progressPercent = 75 + Math.round((visited / withSites.length) * 23);
+					this.mark(job, 'enrich_websites', 'running', `${visited} / ${withSites.length}`);
+					return this.persist(job);
 				});
-				if (!latest || latest.status !== FitnessLeadsJobStatus.RUNNING) {
-					this.logger.warn(`Job ${jobId} stopped externally — ending enrich worker`);
-					return;
-				}
-				const place = places[i];
-				try {
-					const lead = await this.buildLeadFromPlace(job, place, country, knownCities);
-					leads.push(await this.leadRepo.save(lead));
-				} catch (placeErr: any) {
-					enrichFailures += 1;
-					this.logger.warn(
-						`Lead enrich skipped for "${place?.displayName?.text || 'unknown'}": ${
-							placeErr?.message || placeErr
-						}`,
-					);
-					try {
-						// Still keep the place as a basic lead (no website enrich).
-						const fallback = await this.buildLeadFromPlace(job, place, country, knownCities, {
-							skipWebsiteEnrich: true,
-						});
-						leads.push(await this.leadRepo.save(fallback));
-					} catch (fallbackErr: any) {
-						this.logger.warn(
-							`Could not save fallback lead: ${fallbackErr?.message || fallbackErr}`,
-						);
-					}
-				}
-
-				const pct = 50 + Math.round(((i + 1) / Math.max(places.length, 1)) * 40);
-				job.leadsCount = leads.length;
-				await this.saveJob(job, pct, 'enrich_websites', leads);
+				if (!finished) return;
+				this.mark(job, 'enrich_websites', 'done', String(visited));
+			} else {
+				this.mark(job, 'enrich_websites', 'skipped');
 			}
-			const enrichMsg =
-				enrichFailures > 0
-					? `${leads.length} leads (${enrichFailures} enrich issues skipped)`
-					: `${leads.length} enriched`;
-			await this.setStep(job, 'enrich_websites', 'done', enrichMsg);
-			await this.saveJob(job, 95, 'save', leads);
-
-			await this.setStep(job, 'save', 'running');
-			job.status = FitnessLeadsJobStatus.DONE;
-			job.progressPercent = 100;
-			job.currentStep = 'done';
-			job.finishedAt = new Date();
-			job.leadsCount = leads.length;
-			job.errorMessage =
-				enrichFailures > 0
-					? `Completed with ${enrichFailures} website enrich skip(s). Leads were still saved.`
-					: null;
-			await this.setStep(job, 'save', 'done', 'Saved');
-			await this.saveJob(job, 100, 'done', leads);
+			this.mark(job, 'save', 'done');
 		} catch (error: any) {
 			this.logger.error(`Fitness leads job ${jobId} failed: ${error?.message || error}`);
-			// If we already saved leads, finish as DONE so the UI can use them.
-			const savedCount = await this.leadRepo.count({ where: { jobId } });
-			if (savedCount > 0) {
-				const savedLeads = await this.leadRepo.find({
-					where: { jobId },
-					order: { createdAt: 'ASC' },
-					take: 2000,
-				});
-				job.status = FitnessLeadsJobStatus.DONE;
-				job.progressPercent = 100;
-				job.currentStep = 'done';
-				job.finishedAt = new Date();
-				job.leadsCount = savedCount;
-				job.errorMessage = `Completed with partial results after error: ${
-					error?.message || 'Job interrupted'
-				}`;
-				job.steps = (job.steps || []).map((s: any) => {
-					if (s.id === 'enrich_websites' && s.status === 'running') {
-						return {
-							...s,
-							status: 'done',
-							message: `${savedCount} leads (partial)`,
-							finishedAt: new Date().toISOString(),
-						};
+			problem = error?.message || 'Job failed';
+		} finally {
+			clearInterval(heartbeat);
+			await this.settle(jobId);
+		}
+
+		const saved = await this.leadRepo.count({ where: { jobId } });
+		job.leadsCount = saved;
+		job.errorMessage = problem;
+		job.finishedAt = new Date();
+		job.progressPercent = 100;
+		job.currentStep = 'done';
+		await this.persist(job, problem && !saved ? FitnessLeadsJobStatus.FAILED : FitnessLeadsJobStatus.DONE);
+	}
+
+	private async searchGoogle(
+		job: FitnessLeadsJob,
+		apiKey: string,
+		found: PlaceCollector,
+		withSites: FitnessLead[],
+	): Promise<'stopped' | { problem: string | null }> {
+		const country = FITNESS_COUNTRIES[job.countryKey as FitnessCountryKey];
+		const plan = searchPlan(job.categories, job.cities);
+		let failuresInARow = 0;
+
+		for (const [index, step] of plan.entries()) {
+			let pageToken: string | null = null;
+			for (let page = 0; page < PAGES_PER_QUERY && !found.full; page++) {
+				let result: Awaited<ReturnType<FitnessGooglePlacesService['textSearchPage']>>;
+				try {
+					job.googleRequests += 1;
+					result = await this.askGoogle(apiKey, `${step.keyword} in ${step.place}, ${country.name}`, country.code, pageToken);
+					failuresInARow = 0;
+				} catch (error: any) {
+					failuresInARow += 1;
+					this.logger.warn(`Google search failed [${step.keyword} / ${step.place}]: ${error?.message || error}`);
+					// A refused key or a spent quota will refuse every next question too.
+					if ([401, 403, 429].includes(error?.status) || failuresInARow >= 5) {
+						return { problem: `Google Places: ${error?.message || 'request failed'}` };
 					}
-					if (s.id === 'save' && s.status !== 'done') {
-						return {
-							...s,
-							status: 'done',
-							message: 'Saved partial',
-							finishedAt: new Date().toISOString(),
-						};
-					}
-					return s;
-				});
-				await this.jobRepo.save(job);
-				await this.cacheJob(job, savedLeads);
-				return;
+					break;
+				}
+				const fresh = found.take(result.places);
+				await this.savePlaces(job, fresh, step.city, withSites);
+				job.leadsCount = found.count;
+				job.progressPercent = Math.max(
+					job.progressPercent,
+					Math.round(Math.max((index + 1) / plan.length, found.count / found.limit) * 70),
+				);
+				this.mark(job, 'places_search', 'running', `${step.keyword} · ${step.place}`);
+				if (!(await this.persist(job))) return 'stopped';
+				pageToken = result.next;
+				// A page with nothing new means the next one is not worth paying for.
+				if (!pageToken || !fresh.length) break;
+				await sleep(200);
 			}
-			job.status = FitnessLeadsJobStatus.FAILED;
-			job.errorMessage = error?.message || 'Job failed';
-			job.finishedAt = new Date();
-			await this.jobRepo.save(job);
-			await this.cacheJob(job);
+			if (found.full) break;
+			await sleep(200);
+		}
+		return { problem: null };
+	}
+
+	/** Waits and asks again when Google says "too fast". */
+	private async askGoogle(apiKey: string, query: string, code: string, pageToken: string | null) {
+		for (let attempt = 0; ; attempt++) {
+			try {
+				return await this.places.textSearchPage(apiKey, query, code, pageToken);
+			} catch (error) {
+				if (!(error instanceof GooglePlacesError) || error.status !== 429 || attempt >= 2) throw error;
+				await sleep(this.googleBackoffMs * (attempt + 1));
+			}
 		}
 	}
 
-	private async buildLeadFromPlace(
-		job: FitnessLeadsJob,
-		place: any,
-		country: { name: string },
-		knownCities: string[],
-		opts?: { skipWebsiteEnrich?: boolean },
-	) {
-		const phone = place.internationalPhoneNumber || place.nationalPhoneNumber || '';
-		let enrichment = {
-			emails: [] as string[],
-			sourceUrl: null as string | null,
-			social: {
-				instagram: '',
-				linkedin: '',
-				facebook: '',
-				twitter: '',
-				tiktok: '',
-				youtube: '',
-				whatsapp: '',
+	/** False when the search was stopped meanwhile. */
+	private async searchOsm(job: FitnessLeadsJob, found: PlaceCollector, withSites: FitnessLead[]) {
+		const country = job.countryKey as FitnessCountryKey;
+		const add = async (places: any[], city: string) => {
+			await this.savePlaces(job, found.take(places), city, withSites);
+			job.leadsCount = found.count;
+			return this.persist(job);
+		};
+		if (job.allCities) {
+			return add(await this.osm.searchCountry(FITNESS_COUNTRIES[country].code), '');
+		}
+		for (const city of job.cities) {
+			const coords = FITNESS_CITY_COORDS[country]?.[city];
+			if (!coords || found.full) continue;
+			if (!(await add(await this.osm.search(coords.lat, coords.lng, city), city))) return false;
+			await sleep(700);
+		}
+		return true;
+	}
+
+	private async savePlaces(job: FitnessLeadsJob, places: any[], city: string, withSites: FitnessLead[]) {
+		if (!places.length) return;
+		const saved = await this.leadRepo.save(places.map(place => this.leadFromPlace(job, place, city)));
+		withSites.push(...saved.filter(lead => lead.website));
+	}
+
+	/** Writes the progress, unless the search is no longer running; then it returns false. */
+	private async persist(job: FitnessLeadsJob, status = FitnessLeadsJobStatus.RUNNING) {
+		const { affected } = await this.jobRepo.update(
+			{ id: job.id, status: FitnessLeadsJobStatus.RUNNING },
+			{
+				status,
+				progressPercent: job.progressPercent,
+				currentStep: job.currentStep,
+				steps: job.steps as any,
+				leadsCount: job.leadsCount,
+				googleRequests: job.googleRequests,
+				errorMessage: job.errorMessage,
+				finishedAt: job.finishedAt,
 			},
-			verification: null as string | null,
-			emailSource: null as string | null,
-		};
-		const websiteUri = place.websiteUri || '';
-		if (!opts?.skipWebsiteEnrich && job.enrichWebsites && websiteUri) {
-			try {
-				enrichment = await this.websiteEnrich.enrichFromWebsite(websiteUri, phone);
-			} catch (err: any) {
-				this.logger.warn(
-					`Website enrich failed for ${websiteUri}: ${err?.message || err}`,
-				);
-			}
-		}
-		const osmSocial = place._osmSocial || {};
-		enrichment.social = {
-			instagram: enrichment.social.instagram || osmSocial.instagram || '',
-			linkedin: enrichment.social.linkedin || osmSocial.linkedin || '',
-			facebook: enrichment.social.facebook || osmSocial.facebook || '',
-			twitter: enrichment.social.twitter || osmSocial.twitter || '',
-			tiktok: enrichment.social.tiktok || '',
-			youtube: enrichment.social.youtube || osmSocial.youtube || '',
-			whatsapp: enrichment.social.whatsapp || osmSocial.whatsapp || '',
-		};
-		if (!enrichment.social.whatsapp && phone) {
-			enrichment.social.whatsapp = extractWhatsAppFromPhone(phone);
-		}
-
-		const bestEmail = getBestEmail(enrichment.emails);
-		const city = extractCityFromAddress(
-			place.formattedAddress || '',
-			knownCities,
-			job.cities[0] || '',
 		);
-		const neighborhood = extractNeighborhood(place, city);
-		const address = String(
-			place.formattedAddress || place.shortFormattedAddress || '',
-		).trim();
-		const notes = [
-			enrichment.emailSource ? `Email source: ${enrichment.emailSource}` : null,
-			neighborhood ? `Area: ${neighborhood}` : null,
-			place._source ? `Found via: ${place._source}` : null,
-			opts?.skipWebsiteEnrich ? 'Enrich skipped (site error)' : null,
-		]
-			.filter(Boolean)
-			.join(' | ');
+		return affected > 0;
+	}
 
+	/** A page that was on its way when the search was stopped or deleted still landed: count it, or clear it. */
+	private async settle(jobId: string) {
+		const leadsCount = await this.leadRepo.count({ where: { jobId } });
+		const { affected } = await this.jobRepo.update({ id: jobId }, { leadsCount });
+		if (!affected) await this.leadRepo.delete({ jobId });
+	}
+
+	private leadFromPlace(job: FitnessLeadsJob, place: any, searchedCity: string) {
+		const country = FITNESS_COUNTRIES[job.countryKey as FitnessCountryKey];
+		const phone = place.internationalPhoneNumber || place.nationalPhoneNumber || '';
+		const social = place._osmSocial || {};
+		const address = String(place.formattedAddress || place.shortFormattedAddress || '').trim();
+		const city = extractCityFromAddress(address, FITNESS_CITIES[job.countryKey as FitnessCountryKey], place._city || searchedCity);
+		const neighborhood = extractNeighborhood(place, city);
+		const fit = (value: string | null | undefined, max: number) => (value ? String(value).slice(0, max) : null);
 		return this.leadRepo.create({
 			jobId: job.id,
 			userId: job.userId,
-			businessName: place.displayName?.text || 'Unknown',
+			businessName: fit(place.displayName?.text, 512) || 'Unknown',
 			businessType: classifyBusinessType(place.displayName?.text),
-			email: bestEmail,
 			country: country.name,
-			city,
-			neighborhood: neighborhood || null,
-			address: address || null,
-			website: websiteUri || null,
-			sourceUrl: enrichment.sourceUrl || place.googleMapsUri || null,
-			linkedinUrl: enrichment.social.linkedin || null,
-			instagramUrl: enrichment.social.instagram || null,
-			facebookUrl: enrichment.social.facebook || null,
-			twitterUrl: enrichment.social.twitter || null,
-			tiktokUrl: enrichment.social.tiktok || null,
-			youtubeUrl: enrichment.social.youtube || null,
-			whatsappUrl: enrichment.social.whatsapp || null,
-			emailType: bestEmail ? classifyEmailType(bestEmail) : null,
-			verificationStatus: bestEmail
-				? enrichment.verification ||
-					getVerificationStatus(bestEmail, Boolean(enrichment.sourceUrl))
-				: 'No Email Found',
-			notes: notes || null,
-			phone: phone || null,
+			city: fit(city, 128),
+			neighborhood: fit(neighborhood, 256),
+			address: fit(address, 1024),
+			website: fit(place.websiteUri, 1024),
+			sourceUrl: fit(place.googleMapsUri, 1024),
+			linkedinUrl: fit(social.linkedin, 512),
+			instagramUrl: fit(social.instagram, 512),
+			facebookUrl: fit(social.facebook, 512),
+			twitterUrl: fit(social.twitter, 512),
+			youtubeUrl: fit(social.youtube, 512),
+			whatsappUrl: fit(social.whatsapp || extractWhatsAppFromPhone(phone), 512),
+			verificationStatus: 'No Email Found',
+			notes: [neighborhood && `Area: ${neighborhood}`, place._source && `Found via: ${place._source}`].filter(Boolean).join(' | ') || null,
+			phone: fit(phone, 64),
 			foundVia: place._source || null,
 		});
 	}
 
-	private async setStep(job: FitnessLeadsJob, id: string, status: string, message?: string) {
-		job.steps = (job.steps || []).map((s: any) =>
-			s.id === id
-				? {
-						...s,
-						status,
-						message: message || null,
-						finishedAt:
-							status === 'done' || status === 'failed' || status === 'skipped'
-								? new Date().toISOString()
-								: s.finishedAt || null,
-					}
-				: s,
+	/** Adds the email and social accounts from the business's own website. A site that fails changes nothing. */
+	private async enrichLead(lead: FitnessLead) {
+		try {
+			const { emails, social, sourceUrl, verification, emailSource } = await this.websiteEnrich.enrichFromWebsite(lead.website, lead.phone);
+			const email = getBestEmail(emails);
+			const patch: Partial<FitnessLead> = {
+				linkedinUrl: lead.linkedinUrl || social.linkedin || null,
+				instagramUrl: lead.instagramUrl || social.instagram || null,
+				facebookUrl: lead.facebookUrl || social.facebook || null,
+				twitterUrl: lead.twitterUrl || social.twitter || null,
+				tiktokUrl: lead.tiktokUrl || social.tiktok || null,
+				youtubeUrl: lead.youtubeUrl || social.youtube || null,
+				whatsappUrl: social.whatsapp || lead.whatsappUrl || null,
+			};
+			if (email) {
+				patch.email = email;
+				patch.emailType = classifyEmailType(email);
+				patch.verificationStatus = verification || getVerificationStatus(email, Boolean(sourceUrl));
+				patch.notes = [emailSource && `Email source: ${emailSource}`, lead.notes].filter(Boolean).join(' | ') || null;
+			}
+			if (sourceUrl) patch.sourceUrl = sourceUrl;
+			await this.leadRepo.update({ id: lead.id }, patch);
+		} catch (error: any) {
+			this.logger.warn(`Website visit failed for ${lead.website}: ${error?.message || error}`);
+		}
+	}
+
+	private mark(job: FitnessLeadsJob, id: string, status: string, message?: string) {
+		const ended = ['done', 'failed', 'skipped'].includes(status);
+		job.steps = job.steps.map((step: any) =>
+			step.id === id
+				? { ...step, status, message: message || null, finishedAt: ended ? new Date().toISOString() : null }
+				: step,
 		);
 		job.currentStep = id;
-		await this.jobRepo.save(job);
-		await this.cacheJob(job);
-	}
-
-	private async saveJob(
-		job: FitnessLeadsJob,
-		percent: number,
-		step: string,
-		leads?: FitnessLead[],
-	) {
-		job.progressPercent = percent;
-		job.currentStep = step;
-		await this.jobRepo.save(job);
-		await this.cacheJob(job, leads);
-	}
-
-	private async cacheJob(job: FitnessLeadsJob, leads?: FitnessLead[]) {
-		let items = leads;
-		if (!items) {
-			items = await this.leadRepo.find({
-				where: { jobId: job.id },
-				order: { createdAt: 'DESC' },
-				take: 300,
-			});
-		}
-		const payload = this.toClient(job, items);
-		this.memory.set(job.id, payload);
-		await this.redis.set(`fitness-leads:job:${job.id}`, payload, 60 * 60 * 6);
 	}
 
 	private toClient(job: FitnessLeadsJob, leads: FitnessLead[]) {
@@ -693,7 +637,11 @@ Rules:
 			steps: job.steps,
 			countryKey: job.countryKey,
 			cities: job.cities,
+			allCities: job.allCities,
 			categories: job.categories,
+			maxPlaces: job.maxPlaces,
+			googleRequests: job.googleRequests,
+			stoppedByUser: job.stoppedByUser,
 			leadsCount: job.leadsCount || leads.length,
 			errorMessage: job.errorMessage,
 			userId: job.userId,
@@ -729,6 +677,7 @@ Rules:
 			phone: l.phone,
 			foundVia: l.foundVia,
 			createdAt: l.createdAt,
+			updatedAt: l.updatedAt,
 		};
 	}
 }

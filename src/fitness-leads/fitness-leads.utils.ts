@@ -105,7 +105,8 @@ export function extractCityFromAddress(
 	fallback: string,
 ): string {
 	const lower = String(address || '').toLowerCase();
-	for (const city of knownCities) {
+	// Longest first, so an address in "New Cairo" is not filed under "Cairo".
+	for (const city of [...knownCities].sort((a, b) => b.length - a.length)) {
 		if (lower.includes(city.toLowerCase())) return city;
 	}
 	return fallback;
@@ -206,14 +207,4 @@ export function placeKey(place: any) {
 			place?.internationalPhoneNumber || place?.nationalPhoneNumber || ''
 		}`
 	);
-}
-
-export function dedupePlaces(places: any[]) {
-	const seen = new Set<string>();
-	return places.filter(p => {
-		const key = placeKey(p);
-		if (!key || seen.has(key)) return false;
-		seen.add(key);
-		return true;
-	});
 }

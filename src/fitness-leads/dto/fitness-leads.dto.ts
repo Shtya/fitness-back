@@ -9,6 +9,7 @@ import {
 	Min,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { MAX_PLACES_LIMIT } from '../lead-search';
 
 export class StartFitnessLeadsJobDto {
 	@IsString()
@@ -18,6 +19,11 @@ export class StartFitnessLeadsJobDto {
 	@IsArray()
 	@IsString({ each: true })
 	cities?: string[];
+
+	/** Search every city of the country; `cities` is then ignored. */
+	@IsOptional()
+	@IsBoolean()
+	allCities?: boolean;
 
 	@IsOptional()
 	@IsArray()
@@ -36,7 +42,7 @@ export class StartFitnessLeadsJobDto {
 	@Type(() => Number)
 	@IsInt()
 	@Min(5)
-	@Max(1000)
+	@Max(MAX_PLACES_LIMIT)
 	maxPlaces?: number;
 }
 

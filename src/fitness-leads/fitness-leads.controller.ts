@@ -78,8 +78,14 @@ export class FitnessLeadsController {
 
 	@Get('jobs/:jobId')
 	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
-	getJob(@Req() req: any, @Param('jobId') jobId: string) {
-		return this.service.getJob(jobId, req.user?.id);
+	getJob(@Req() req: any, @Param('jobId') jobId: string, @Query('since') since?: string) {
+		return this.service.getJob(jobId, req.user?.id, since);
+	}
+
+	@Post('jobs/:jobId/stop')
+	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
+	stopJob(@Req() req: any, @Param('jobId') jobId: string) {
+		return this.service.stopJob(jobId, req.user?.id);
 	}
 
 	@Put('jobs/:jobId/favorite')

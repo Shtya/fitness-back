@@ -26,12 +26,146 @@ export type So7baSeedTemplate = {
 	exampleBodyParams?: string[];
 	presentationUrl: string;
 	description: string;
+	/** Offered on the templates page as ready to send for review. */
+	ready?: boolean;
 };
 
 const PRESENTATION_EN = 'https://so7bafit.com/en/presentation';
 const PRESENTATION_AR = 'https://so7bafit.com/ar/presentation';
+const SITE_EN = 'https://so7bafit.com/en';
+const SITE_AR = 'https://so7bafit.com/ar';
 
 export const SO7BA_META_TEMPLATE_SEEDS: So7baSeedTemplate[] = [
+	// First message to someone who never wrote to us: Meta counts that as marketing.
+	{
+		key: 'intro_marketing_ar',
+		name: 'so7ba_intro_marketing_ar',
+		language: 'ar',
+		category: 'MARKETING',
+		headerFormat: 'TEXT',
+		headerText: 'كل شغلك مع عملائك في مكان واحد',
+		bodyText: [
+			'أهلًا {{1}}،',
+			'',
+			'لو بتتابع عملاءك بين واتساب وإكسل وملفات PDF، فـ So7baFit بيجمع ده كله في نظام واحد باسمك ولوجوك:',
+			'',
+			'• خطط التمرين والتغذية',
+			'• القياسات والصور والتقارير الأسبوعية',
+			'• الاشتراكات والمدفوعات',
+			'• تطبيق لعميلك يفتح منه خطته كل يوم',
+			'',
+			'الفيديو تحت بيوريك النظام شغال إزاي من جوه، وباقي التفاصيل على الموقع.',
+			'',
+			'لو عجبك، نحدد ميتنج قصير نتكلم فيه عن شغلك إنت. ولو عندك أي سؤال، اكتبه هنا وهنرد عليك.',
+		].join('\n'),
+		footerText: 'So7baFit',
+		buttons: [
+			{ type: 'URL', text: 'شوف الفيديو', url: `${SITE_AR}#video` },
+			{ type: 'URL', text: 'افتح الموقع', url: SITE_AR },
+			{ type: 'QUICK_REPLY', text: 'نحدد ميتنج' },
+			{ type: 'QUICK_REPLY', text: 'عندي سؤال' },
+			{ type: 'QUICK_REPLY', text: 'مش مهتم' },
+		],
+		exampleBodyParams: ['كابتن أحمد'],
+		presentationUrl: SITE_AR,
+		description: 'أول رسالة لرقم ماكلمكش قبل كده',
+		ready: true,
+	},
+	{
+		key: 'intro_marketing_en',
+		name: 'so7ba_intro_marketing_en',
+		language: 'en_US',
+		category: 'MARKETING',
+		headerFormat: 'TEXT',
+		headerText: 'All your client work in one place',
+		bodyText: [
+			'Hi {{1}},',
+			'',
+			'If you follow your clients across WhatsApp, Excel and PDF files, So7baFit brings it all into one system, under your own name and logo:',
+			'',
+			'• Workout and nutrition plans',
+			'• Measurements, photos and weekly reports',
+			'• Subscriptions and payments',
+			'• An app where your client opens the plan every day',
+			'',
+			'The video below shows the system from the inside, and the website has the rest.',
+			'',
+			'If you like it, we can set a short meeting about how you work. And if you have a question, write it here and we will answer.',
+		].join('\n'),
+		footerText: 'So7baFit',
+		buttons: [
+			{ type: 'URL', text: 'Watch the video', url: `${SITE_EN}#video` },
+			{ type: 'URL', text: 'Open the website', url: SITE_EN },
+			{ type: 'QUICK_REPLY', text: 'Set a meeting' },
+			{ type: 'QUICK_REPLY', text: 'I have a question' },
+			{ type: 'QUICK_REPLY', text: 'Not interested' },
+		],
+		exampleBodyParams: ['Coach Ahmed'],
+		presentationUrl: SITE_EN,
+		description: 'First message to a number that never wrote to you',
+		ready: true,
+	},
+	// Follows up on a demo the person asked for, with no selling in it: that is what Meta accepts as utility.
+	{
+		key: 'demo_request_ar',
+		name: 'so7ba_demo_request_ar',
+		language: 'ar',
+		category: 'UTILITY',
+		headerFormat: 'TEXT',
+		headerText: 'طلب عرض So7baFit',
+		bodyText: [
+			'أهلًا {{1}}،',
+			'',
+			'وصلنا طلبك لعرض توضيحي لنظام So7baFit، وفاضل نحدد الميعاد.',
+			'',
+			'مدة الميتنج: حوالي 15 دقيقة أونلاين.',
+			'قبل الميتنج: الفيديو تحت بيوضح شاشات النظام، والموقع فيه التفاصيل.',
+			'',
+			'اختار من الأزرار، أو اكتب هنا اليوم والساعة المناسبين ليك، أو أي سؤال تحب نجاوبه قبل الميعاد.',
+		].join('\n'),
+		footerText: 'So7baFit',
+		buttons: [
+			{ type: 'URL', text: 'شوف الفيديو', url: `${SITE_AR}#video` },
+			{ type: 'URL', text: 'افتح الموقع', url: SITE_AR },
+			{ type: 'QUICK_REPLY', text: 'حدد الميعاد' },
+			{ type: 'QUICK_REPLY', text: 'عندي سؤال' },
+			{ type: 'QUICK_REPLY', text: 'إلغاء الطلب' },
+		],
+		exampleBodyParams: ['كابتن أحمد'],
+		presentationUrl: SITE_AR,
+		description: 'لحد رد عليك أو طلب عرض للنظام',
+		ready: true,
+	},
+	{
+		key: 'demo_request_en',
+		name: 'so7ba_demo_request_en',
+		language: 'en_US',
+		category: 'UTILITY',
+		headerFormat: 'TEXT',
+		headerText: 'Your So7baFit demo request',
+		bodyText: [
+			'Hi {{1}},',
+			'',
+			'We received your request for a So7baFit demo, and the time still needs to be set.',
+			'',
+			'Length: about 15 minutes, online.',
+			'Before the meeting: the video below walks through the screens, and the website has the details.',
+			'',
+			'Use the buttons, or write the day and time that suit you, or any question you would like answered first.',
+		].join('\n'),
+		footerText: 'So7baFit',
+		buttons: [
+			{ type: 'URL', text: 'Watch the video', url: `${SITE_EN}#video` },
+			{ type: 'URL', text: 'Open the website', url: SITE_EN },
+			{ type: 'QUICK_REPLY', text: 'Set the time' },
+			{ type: 'QUICK_REPLY', text: 'I have a question' },
+			{ type: 'QUICK_REPLY', text: 'Cancel my request' },
+		],
+		exampleBodyParams: ['Coach Ahmed'],
+		presentationUrl: SITE_EN,
+		description: 'For someone who replied or asked for a demo',
+		ready: true,
+	},
 	{
 		key: 'fitness_outreach_ar_util',
 		name: 'so7ba_fitness_util_ar',

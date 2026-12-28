@@ -1,3 +1,5 @@
+import { COUNTRY_CITIES } from './fitness-cities';
+
 export const FITNESS_COUNTRIES = {
 	sa: { name: 'Saudi Arabia', nameAr: 'المملكة العربية السعودية', code: 'SA' },
 	eg: { name: 'Egypt', nameAr: 'مصر', code: 'EG' },
@@ -10,15 +12,7 @@ export const FITNESS_COUNTRIES = {
 
 export type FitnessCountryKey = keyof typeof FITNESS_COUNTRIES;
 
-export const FITNESS_CITIES: Record<FitnessCountryKey, string[]> = {
-	sa: ['Riyadh', 'Jeddah', 'Dammam', 'Mecca', 'Medina', 'Khobar'],
-	eg: ['Cairo', 'Giza', 'Alexandria', '6th of October', 'New Cairo'],
-	ae: ['Dubai', 'Abu Dhabi', 'Sharjah', 'Ajman', 'Al Ain'],
-	qa: ['Doha', 'Al Rayyan', 'Al Wakrah'],
-	kw: ['Kuwait City', 'Hawalli', 'Salmiya', 'Farwaniya'],
-	bh: ['Manama', 'Riffa', 'Muharraq'],
-	om: ['Muscat', 'Salalah', 'Sohar'],
-};
+export const FITNESS_CITIES: Record<FitnessCountryKey, string[]> = COUNTRY_CITIES;
 
 export const FITNESS_CITY_COORDS: Record<
 	FitnessCountryKey,
@@ -107,8 +101,6 @@ export const FITNESS_CATEGORIES = [
 	'عقارات',
 	'متجر إلكتروني',
 ];
-
-export const FITNESS_NEARBY_TYPES = ['gym', 'fitness_center', 'sports_complex'];
 
 export const FITNESS_CONTACT_PATHS = [
 	'contact',

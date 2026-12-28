@@ -55,6 +55,9 @@ export class FitnessLeadsJob {
 	@Column({ type: 'jsonb', default: [] })
 	cities: string[];
 
+	@Column({ name: 'all_cities', type: 'boolean', default: false })
+	allCities: boolean;
+
 	@Column({ type: 'jsonb', default: [] })
 	categories: string[];
 
@@ -78,6 +81,14 @@ export class FitnessLeadsJob {
 
 	@Column({ name: 'leads_count', type: 'int', default: 0 })
 	leadsCount: number;
+
+	/** Paid Google Places requests this search has made. */
+	@Column({ name: 'google_requests', type: 'int', default: 0 })
+	googleRequests: number;
+
+	/** The user pressed stop; what was found by then is kept. */
+	@Column({ name: 'stopped_by_user', type: 'boolean', default: false })
+	stoppedByUser: boolean;
 
 	@Column({ name: 'is_favorite', type: 'boolean', default: false })
 	isFavorite: boolean;
@@ -173,4 +184,8 @@ export class FitnessLead {
 
 	@CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
 	createdAt: Date;
+
+	/** Lets the page ask only for the leads that changed since its last look. */
+	@UpdateDateColumn({ name: 'updated_at', type: 'timestamptz' })
+	updatedAt: Date;
 }

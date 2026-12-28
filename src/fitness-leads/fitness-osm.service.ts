@@ -18,12 +18,24 @@ export class FitnessOsmService {
 		const north = lat + dLat;
 		const east = lng + dLng;
 		const query = `[out:json][timeout:25];(node["leisure"="fitness_centre"](${south},${west},${north},${east});node["amenity"="gym"](${south},${west},${north},${east});way["leisure"="fitness_centre"](${south},${west},${north},${east});way["amenity"="gym"](${south},${west},${north},${east}););out center tags;`;
+		return this.run(query, cityName);
+	}
 
+	/** Every gym mapped in the country, in one free request. */
+	async searchCountry(countryCode: string) {
+		return this.run(
+			`[out:json][timeout:60];area["ISO3166-1"="${countryCode}"][admin_level=2]->.c;(nwr["leisure"="fitness_centre"](area.c);nwr["amenity"="gym"](area.c););out center tags;`,
+			'',
+			70000,
+		);
+	}
+
+	private async run(query: string, cityName: string, timeout = 40000) {
 		for (const endpoint of ENDPOINTS) {
 			try {
 				const { data } = await axios.get(endpoint, {
 					params: { data: query },
-					timeout: 40000,
+					timeout,
 					headers: { Accept: 'application/json' },
 				});
 				return (data.elements || []).map((el: any) => this.normalize(el, cityName));
@@ -63,6 +75,7 @@ export class FitnessOsmService {
 		};
 
 		return {
+			_city: tags['addr:city'] || cityName,
 			id: `osm-${el.type}-${el.id}`,
 			displayName: { text: name },
 			formattedAddress: addressParts.join(', '),
