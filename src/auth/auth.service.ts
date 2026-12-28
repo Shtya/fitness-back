@@ -1497,8 +1497,8 @@ export class AuthService {
 					{
 						coaches: Number(r.coaches || 0),
 						clients: Number(r.clients || 0),
-						activeClients: Number(r.activeclients || 0),
-						suspendedClients: Number(r.suspendedclients || 0),
+						activeClients: Number(r.activeClients || 0),
+						suspendedClients: Number(r.suspendedClients || 0),
 					},
 				]),
 			);

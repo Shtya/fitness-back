@@ -4,6 +4,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 
 import { AuthService } from './auth.service';
+import { UserDirectoryController, UserDirectoryService } from './user-directory.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { JwtAuthGuard } from './guard/jwt-auth.guard';
@@ -27,8 +28,8 @@ import { PageAccessModule } from '../page-access/page-access.module';
       inject: [ConfigService],
     }),
   ],
-  providers: [AuthService, JwtStrategy, JwtAuthGuard, RolesGuard , MailService],
-  controllers: [AuthController],
+  providers: [AuthService, UserDirectoryService, JwtStrategy, JwtAuthGuard, RolesGuard , MailService],
+  controllers: [AuthController, UserDirectoryController],
   exports: [AuthService],
 })
 export class AuthModule {}
