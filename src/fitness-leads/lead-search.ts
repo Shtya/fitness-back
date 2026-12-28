@@ -22,15 +22,37 @@ export function searchPlan(keywords: string[], cities: string[]): SearchStep[] {
 const phoneDigits = (place: any) =>
 	String(place?.internationalPhoneNumber || place?.nationalPhoneNumber || '').replace(/\D/g, '');
 
+const nameAt = (name: any, address: any) => (name && address ? `at:${String(name).slice(0, 512)}|${String(address).trim().slice(0, 1024)}` : '');
+
 /** Keeps each business once: by its Google id, and by phone, as one number listed twice is still one person to message. */
 export class PlaceCollector {
 	private readonly seen = new Set<string>();
+	private readonly saved = new Set<string>();
 	count = 0;
 
 	constructor(readonly limit: number) {}
 
 	get full() {
 		return this.count >= this.limit;
+	}
+
+	/** Businesses saved before the search was interrupted. Their Google id was not kept, so they are known by phone, address or map link. */
+	remember(leads: { phone?: string | null; businessName?: string; address?: string | null; sourceUrl?: string | null }[]) {
+		for (const lead of leads) {
+			const digits = String(lead.phone || '').replace(/\D/g, '');
+			if (digits.length >= 8) this.seen.add(`tel:${digits}`);
+			const at = nameAt(lead.businessName, lead.address);
+			if (at) this.saved.add(at);
+			if (lead.sourceUrl) this.saved.add(lead.sourceUrl);
+			this.count += 1;
+		}
+	}
+
+	private wasSaved(place: any) {
+		return (
+			this.saved.has(nameAt(place?.displayName?.text, place?.formattedAddress || place?.shortFormattedAddress)) ||
+			this.saved.has(place?.googleMapsUri)
+		);
 	}
 
 	/** The new ones, never more than the limit allows. */
@@ -40,7 +62,7 @@ export class PlaceCollector {
 			const key = placeKey(place);
 			const digits = phoneDigits(place);
 			const phone = digits.length >= 8 ? `tel:${digits}` : '';
-			if (!key || this.seen.has(key) || (phone && this.seen.has(phone))) return false;
+			if (!key || this.seen.has(key) || (phone && this.seen.has(phone)) || this.wasSaved(place)) return false;
 			this.seen.add(key);
 			if (phone) this.seen.add(phone);
 			this.count += 1;

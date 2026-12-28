@@ -88,6 +88,12 @@ export class FitnessLeadsController {
 		return this.service.stopJob(jobId, req.user?.id);
 	}
 
+	@Post('jobs/:jobId/resume')
+	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
+	resumeJob(@Req() req: any, @Param('jobId') jobId: string) {
+		return this.service.resumeJob(jobId, req.user?.id);
+	}
+
 	@Put('jobs/:jobId/favorite')
 	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
 	setFavorite(

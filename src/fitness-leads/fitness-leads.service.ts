@@ -43,6 +43,8 @@ import { inParallel, MAX_PLACES_LIMIT, PAGES_PER_QUERY, PlaceCollector, searchPl
 export class FitnessLeadsService {
 	private readonly logger = new Logger(FitnessLeadsService.name);
 	private readonly googleBackoffMs = 15_000;
+	/** The one worker allowed to write each search: after stop and continue, the earlier one must leave. */
+	private readonly workers = new Map<string, FitnessLeadsJob>();
 
 	constructor(
 		@InjectRepository(FitnessLeadsJob)
@@ -156,12 +158,7 @@ Rules:
 			throw new BadRequestException('Unsupported countryKey');
 		}
 
-		const apiKey = await this.credentials.resolveApiKey('google_places');
-		if (!apiKey) {
-			throw new ServiceUnavailableException(
-				'Google Places API key is required. Save it from Lead Scout → Manage API keys.',
-			);
-		}
+		const apiKey = await this.googleKey();
 
 		const known = FITNESS_CITIES[countryKey] || [];
 		const cities = dto.allCities
@@ -219,13 +216,26 @@ Rules:
 		});
 		await this.jobRepo.save(job);
 
+		this.launch(job.id, apiKey);
+		return this.toClient(job, []);
+	}
+
+	private async googleKey() {
+		const apiKey = await this.credentials.resolveApiKey('google_places');
+		if (!apiKey) {
+			throw new ServiceUnavailableException(
+				'Google Places API key is required. Save it from Lead Scout → Manage API keys.',
+			);
+		}
+		return apiKey;
+	}
+
+	private launch(jobId: string, apiKey: string) {
 		setImmediate(() => {
-			this.runJob(job.id, apiKey).catch(err =>
-				this.logger.error(`Fitness leads job ${job.id} failed: ${err?.message || err}`),
+			this.runJob(jobId, apiKey).catch(err =>
+				this.logger.error(`Fitness leads job ${jobId} failed: ${err?.message || err}`),
 			);
 		});
-
-		return this.toClient(job, []);
 	}
 
 	/** With `since`, only the leads added or changed after that moment, so following a search of thousands stays light. */
@@ -345,6 +355,37 @@ Rules:
 		return this.getJob(jobId, userId);
 	}
 
+	/** Goes on with a search that was stopped or interrupted, from the place it reached, keeping what it found. */
+	async resumeJob(jobId: string, userId?: string) {
+		const job = await this.jobRepo.findOne({ where: { id: jobId } });
+		if (!job || (userId && job.userId && job.userId !== userId)) throw new NotFoundException('Job not found');
+		if (this.canResume(job)) {
+			const apiKey = await this.googleKey();
+			// Matching the status makes a second click do nothing.
+			const { affected } = await this.jobRepo.update(
+				{ id: jobId, status: job.status },
+				{
+					status: FitnessLeadsJobStatus.QUEUED,
+					stoppedByUser: false,
+					errorMessage: null,
+					finishedAt: null,
+					progressPercent: 0,
+					currentStep: 'places_search',
+				},
+			);
+			if (affected) this.launch(jobId, apiKey);
+		}
+		return this.getJob(jobId, userId);
+	}
+
+	/** It ended before covering everything it was asked for. */
+	private canResume(job: FitnessLeadsJob) {
+		return (
+			job.status === FitnessLeadsJobStatus.FAILED ||
+			(job.status === FitnessLeadsJobStatus.DONE && Boolean(job.stoppedByUser || job.errorMessage))
+		);
+	}
+
 	/** Keeps the results of a search that failed or was interrupted. */
 	async finalizeJob(jobId: string, userId?: string) {
 		const job = await this.jobRepo.findOne({ where: { id: jobId } });
@@ -386,6 +427,16 @@ Rules:
 	private async runJob(jobId: string, apiKey: string) {
 		const job = await this.jobRepo.findOne({ where: { id: jobId } });
 		if (!job) return;
+		this.workers.set(jobId, job);
+		try {
+			await this.work(job, apiKey);
+		} finally {
+			if (this.workers.get(jobId) === job) this.workers.delete(jobId);
+		}
+	}
+
+	private async work(job: FitnessLeadsJob, apiKey: string) {
+		const jobId = job.id;
 		job.status = FitnessLeadsJobStatus.RUNNING;
 		await this.jobRepo.update({ id: jobId, status: FitnessLeadsJobStatus.QUEUED }, { status: job.status });
 
@@ -394,18 +445,27 @@ Rules:
 			this.persist(job).catch(() => undefined);
 		}, 45_000);
 		const found = new PlaceCollector(job.maxPlaces);
-		const withSites: FitnessLead[] = [];
+		// Empty for a new search; a continued one starts with what it already has.
+		const saved = await this.leadRepo.find({ where: { jobId } });
+		found.remember(saved);
+		const withSites = this.notVisited(job, saved);
+		const from = this.reached(job);
+		const osmBefore = job.steps.find((step: any) => step.id === 'osm_search');
+		job.leadsCount = found.count;
 		let problem: string | null = null;
 
 		try {
 			this.mark(job, 'places_search', 'running');
 			if (!(await this.persist(job))) return;
-			const google = await this.searchGoogle(job, apiKey, found, withSites);
+			const google = await this.searchGoogle(job, apiKey, found, withSites, from);
 			if (google === 'stopped') return;
 			problem = google.problem;
 			this.mark(job, 'places_search', problem && !found.count ? 'failed' : 'done', String(found.count));
 
-			if (job.useOsm && !found.full) {
+			// Only a finished directory search leaves its count behind.
+			if (osmBefore?.status === 'done' && osmBefore.message) {
+				this.mark(job, 'osm_search', 'done', osmBefore.message);
+			} else if (job.useOsm && !found.full) {
 				this.mark(job, 'osm_search', 'running');
 				job.progressPercent = 70;
 				if (!(await this.persist(job))) return;
@@ -440,13 +500,30 @@ Rules:
 			await this.settle(jobId);
 		}
 
-		const saved = await this.leadRepo.count({ where: { jobId } });
-		job.leadsCount = saved;
+		job.leadsCount = await this.leadRepo.count({ where: { jobId } });
 		job.errorMessage = problem;
 		job.finishedAt = new Date();
 		job.progressPercent = 100;
 		job.currentStep = 'done';
-		await this.persist(job, problem && !saved ? FitnessLeadsJobStatus.FAILED : FitnessLeadsJobStatus.DONE);
+		await this.persist(job, problem && !job.leadsCount ? FitnessLeadsJobStatus.FAILED : FitnessLeadsJobStatus.DONE);
+	}
+
+	/** The first question not fully asked yet. Searches from before `next` was kept are found by the question they were on. */
+	private reached(job: FitnessLeadsJob) {
+		const step = job.steps.find((s: any) => s.id === 'places_search');
+		if (Number.isInteger(step?.next)) return step.next as number;
+		const plan = searchPlan(job.categories, job.cities);
+		return Math.max(0, plan.findIndex(s => `${s.keyword} · ${s.place}` === step?.message));
+	}
+
+	private setNext(job: FitnessLeadsJob, next: number) {
+		job.steps = job.steps.map((step: any) => (step.id === 'places_search' ? { ...step, next } : step));
+	}
+
+	/** Saved businesses whose website still has to be visited. A visit always updates the row. */
+	private notVisited(job: FitnessLeadsJob, saved: FitnessLead[]) {
+		const started = Boolean(job.steps.find((step: any) => step.id === 'enrich_websites')?.message);
+		return saved.filter(lead => lead.website && (!started || +new Date(lead.updatedAt) <= +new Date(lead.createdAt)));
 	}
 
 	private async searchGoogle(
@@ -454,12 +531,18 @@ Rules:
 		apiKey: string,
 		found: PlaceCollector,
 		withSites: FitnessLead[],
+		from: number,
 	): Promise<'stopped' | { problem: string | null }> {
 		const country = FITNESS_COUNTRIES[job.countryKey as FitnessCountryKey];
 		const plan = searchPlan(job.categories, job.cities);
 		let failuresInARow = 0;
+		let firstFailure = from;
+		job.progressPercent = Math.round(Math.min(1, Math.max(from / plan.length, found.count / found.limit)) * 70);
+		this.setNext(job, from);
 
 		for (const [index, step] of plan.entries()) {
+			if (index < from) continue;
+			if (found.full) break;
 			let pageToken: string | null = null;
 			for (let page = 0; page < PAGES_PER_QUERY && !found.full; page++) {
 				let result: Awaited<ReturnType<FitnessGooglePlacesService['textSearchPage']>>;
@@ -468,14 +551,17 @@ Rules:
 					result = await this.askGoogle(apiKey, `${step.keyword} in ${step.place}, ${country.name}`, country.code, pageToken);
 					failuresInARow = 0;
 				} catch (error: any) {
+					if (!failuresInARow) firstFailure = index;
 					failuresInARow += 1;
 					this.logger.warn(`Google search failed [${step.keyword} / ${step.place}]: ${error?.message || error}`);
 					// A refused key or a spent quota will refuse every next question too.
 					if ([401, 403, 429].includes(error?.status) || failuresInARow >= 5) {
+						this.setNext(job, firstFailure);
 						return { problem: `Google Places: ${error?.message || 'request failed'}` };
 					}
 					break;
 				}
+				if (this.workers.get(job.id) !== job) return 'stopped';
 				const fresh = found.take(result.places);
 				await this.savePlaces(job, fresh, step.city, withSites);
 				job.leadsCount = found.count;
@@ -483,6 +569,7 @@ Rules:
 					job.progressPercent,
 					Math.round(Math.max((index + 1) / plan.length, found.count / found.limit) * 70),
 				);
+				this.setNext(job, index);
 				this.mark(job, 'places_search', 'running', `${step.keyword} · ${step.place}`);
 				if (!(await this.persist(job))) return 'stopped';
 				pageToken = result.next;
@@ -493,6 +580,7 @@ Rules:
 			if (found.full) break;
 			await sleep(200);
 		}
+		if (!found.full) this.setNext(job, plan.length);
 		return { problem: null };
 	}
 
@@ -512,6 +600,7 @@ Rules:
 	private async searchOsm(job: FitnessLeadsJob, found: PlaceCollector, withSites: FitnessLead[]) {
 		const country = job.countryKey as FitnessCountryKey;
 		const add = async (places: any[], city: string) => {
+			if (this.workers.get(job.id) !== job) return false;
 			await this.savePlaces(job, found.take(places), city, withSites);
 			job.leadsCount = found.count;
 			return this.persist(job);
@@ -536,6 +625,7 @@ Rules:
 
 	/** Writes the progress, unless the search is no longer running; then it returns false. */
 	private async persist(job: FitnessLeadsJob, status = FitnessLeadsJobStatus.RUNNING) {
+		if (this.workers.get(job.id) !== job) return false;
 		const { affected } = await this.jobRepo.update(
 			{ id: job.id, status: FitnessLeadsJobStatus.RUNNING },
 			{
@@ -642,6 +732,7 @@ Rules:
 			maxPlaces: job.maxPlaces,
 			googleRequests: job.googleRequests,
 			stoppedByUser: job.stoppedByUser,
+			canResume: this.canResume(job),
 			leadsCount: job.leadsCount || leads.length,
 			errorMessage: job.errorMessage,
 			userId: job.userId,
