@@ -84,13 +84,33 @@ export class MetaWhatsAppConversationsService {
 		}
 
 		const rows = await qb.getMany();
-		const repliedIds =
-			normalizedFilter === 'replied'
-				? new Set(rows.map(c => c.id))
-				: await this.findRepliedToTemplateIds(rows.map(c => c.id));
-		return rows.map(c =>
-			this.serializeConversation(c, { repliedToTemplate: repliedIds.has(c.id) }),
+		const ids = rows.map(c => c.id);
+		const [repliedIds, lastSent] = await Promise.all([
+			normalizedFilter === 'replied' ? new Set(ids) : this.findRepliedToTemplateIds(ids),
+			this.lastSentStatuses(ids),
+		]);
+		return rows.map(c => ({
+			...this.serializeConversation(c, { repliedToTemplate: repliedIds.has(c.id) }),
+			lastMessageStatus: lastSent.get(c.id) || null,
+		}));
+	}
+
+	/** Where our message got to, for the chats whose last message is ours. */
+	private async lastSentStatuses(conversationIds: string[]) {
+		if (!conversationIds.length) return new Map<string, string>();
+		const rows: Array<{ id: string; status: string }> = await this.messageRepo.query(
+			`SELECT c.id, m.status
+			 FROM unnest($1::uuid[]) AS c(id)
+			 CROSS JOIN LATERAL (
+				SELECT direction, status FROM meta_whatsapp_messages
+				WHERE conversation_id = c.id
+				ORDER BY created_at DESC
+				LIMIT 1
+			 ) m
+			 WHERE m.direction = $2`,
+			[conversationIds, MetaWaMessageDirection.OUTBOUND],
 		);
+		return new Map(rows.map(row => [row.id, row.status]));
 	}
 
 	async filterCounts(userId: string) {
@@ -337,6 +357,23 @@ export class MetaWhatsAppConversationsService {
 			conversation: await this.toConversationDto(c),
 			lastInboundWamid: lastInbound?.wamid || null,
 		};
+	}
+
+	async lastInboundWamid(userId: string, conversationId: string) {
+		await this.findEntity(conversationId, await this.ownerConfigId(userId));
+		const last = await this.messageRepo.findOne({
+			where: { conversationId, direction: MetaWaMessageDirection.INBOUND },
+			order: { createdAt: 'DESC' },
+		});
+		return last?.wamid || null;
+	}
+
+	/** Puts the chat back in "unread" as a reminder. Only this inbox changes: Meta has no way to undo a read receipt. */
+	async markUnread(userId: string, conversationId: string) {
+		const c = await this.findEntity(conversationId, await this.ownerConfigId(userId));
+		c.unreadCount = Math.max(1, c.unreadCount || 0);
+		await this.conversationRepo.update({ id: c.id }, { unreadCount: c.unreadCount });
+		return this.toConversationDto(c);
 	}
 
 	async setFavorite(userId: string, conversationId: string, isFavorite: boolean) {

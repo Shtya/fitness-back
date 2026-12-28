@@ -251,6 +251,24 @@ export class MetaWhatsAppController {
 		return result.conversation;
 	}
 
+	/** Shows "typing…" on the customer's phone until we reply, or for 25 seconds. */
+	@Post('conversations/:id/typing')
+	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
+	async typing(@Req() req: any, @Param('id') id: string) {
+		const userId = this.uid(req);
+		const wamid = await this.conversations.lastInboundWamid(userId, id);
+		if (!wamid) return { shown: false };
+		const runtime = await this.config.requireRuntime(userId, { requireEnabled: true });
+		await this.cloudApi.showTyping(runtime.secrets.accessToken, runtime.config.phoneNumberId!, wamid);
+		return { shown: true };
+	}
+
+	@Post('conversations/:id/unread')
+	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
+	markUnread(@Req() req: any, @Param('id') id: string) {
+		return this.conversations.markUnread(this.uid(req), id);
+	}
+
 	@Post('conversations/:id/sync')
 	@Roles(UserRole.ADMIN, UserRole.COACH, UserRole.SUPER_ADMIN)
 	async syncConversation(@Req() req: any, @Param('id') id: string) {
