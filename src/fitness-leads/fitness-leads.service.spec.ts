@@ -30,6 +30,7 @@ function fakeRepo(idKey = 'id') {
 			for (const row of [].concat(data)) {
 				row[idKey] ||= `row${++made}`;
 				row.updatedAt = new Date();
+				row.createdAt ||= row.updatedAt;
 				rows.set(row[idKey], row);
 			}
 			return data;
@@ -133,6 +134,82 @@ describe('a search', () => {
 		await new Promise(resolve => setTimeout(resolve, 20));
 		expect(google).toHaveBeenCalledTimes(4);
 		expect(all.jobs.rows.get(id)).toMatchObject({ status: FitnessLeadsJobStatus.DONE, stoppedByUser: true, leadsCount: 80 });
+	});
+
+	/** Each question has its own 20 businesses, so asking one twice shows. */
+	const byQuestion = () => {
+		const ids = new Map<string, number>();
+		return jest.fn(async (..._args: any[]) => {
+			const base = (ids.get(_args[1]) ?? ids.set(_args[1], ids.size + 1).get(_args[1])) * 100;
+			return { places: Array.from({ length: 20 }, (_, i) => place(base + i, { formattedAddress: `${base + i} St`, websiteUri: `https://g${base + i}.com` })), next: null as string | null };
+		});
+	};
+	const asked = (google: jest.Mock) => google.mock.calls.map(c => c[1]);
+
+	it('continues after a refused request from the question it was on, without repeats', async () => {
+		const pages = byQuestion();
+		let broken = true;
+		const google = jest.fn(async (...args: any[]) => {
+			if (broken && google.mock.calls.length === 4) throw new GooglePlacesError(403, 'quota');
+			return pages(...args);
+		});
+		const { service, leads, enrich, ended } = setup(google);
+		const { jobId } = await service.start('u1', { countryKey: 'bh', cities: ['Sitra', 'Saar'], categories: ['gym', 'coach', 'yoga'], maxPlaces: 5000, useOsm: false });
+		expect(await ended(jobId)).toMatchObject({ status: 'done', leadsCount: 60, errorMessage: 'Google Places: quota' });
+		expect(enrich.enrichFromWebsite).toHaveBeenCalledTimes(60);
+		expect((await service.getJob(jobId, 'u1')).canResume).toBe(true);
+		broken = false;
+		await service.resumeJob(jobId, 'u1');
+		const job = await ended(jobId);
+		expect(job).toMatchObject({ status: 'done', errorMessage: null, progressPercent: 100 });
+		expect((await service.getJob(jobId, 'u1')).canResume).toBe(false);
+		expect(asked(google)[4]).toBe(asked(google)[3]);
+		expect(new Set(asked(google)).size).toBe(google.mock.calls.length - 1);
+		expect(new Set([...leads.rows.values()].map(l => l.phone)).size).toBe(leads.rows.size);
+		expect(job.leadsCount).toBe(leads.rows.size);
+		// Only the new businesses' websites are visited.
+		expect(enrich.enrichFromWebsite).toHaveBeenCalledTimes(leads.rows.size);
+	});
+
+	it('continues a search whose server restarted, even one that kept no position', async () => {
+		const google = byQuestion();
+		const { service, jobs, leads, ended } = setup(google);
+		const { jobId } = await service.start('u1', { countryKey: 'bh', cities: ['Sitra', 'Saar'], categories: ['gym', 'coach'], maxPlaces: 5000, useOsm: false });
+		await ended(jobId);
+		const all = leads.rows.size;
+		const questions = asked(google).length;
+		// As a restart leaves it: running, silent, on its third question.
+		const row = jobs.rows.get(jobId);
+		Object.assign(row, { status: 'running', updatedAt: new Date(Date.now() - 600_000) });
+		row.steps = row.steps.map((s: any) => (s.id === 'places_search' ? { id: s.id, status: 'running', message: 'coach · Sitra' } : { id: s.id, status: 'pending' }));
+		[...leads.rows.keys()].slice(40).forEach(key => leads.rows.delete(key));
+		google.mockClear();
+		expect(await service.getJob(jobId, 'u1')).toMatchObject({ status: 'done', canResume: true, leadsCount: 40 });
+		await service.resumeJob(jobId, 'u1');
+		expect(await ended(jobId)).toMatchObject({ status: 'done', errorMessage: null, leadsCount: all });
+		expect(google).toHaveBeenCalledTimes(questions - 2);
+	});
+
+	it('has one worker when it is stopped and continued while a page is on its way', async () => {
+		let service: FitnessLeadsService;
+		let id = '';
+		const pages = byQuestion();
+		const google = jest.fn(async (...args: any[]) => {
+			if (google.mock.calls.length === 3) {
+				await service.stopJob(id, 'u1');
+				await Promise.all([service.resumeJob(id, 'u1'), service.resumeJob(id, 'u1')]);
+				await new Promise(resolve => setTimeout(resolve, 30));
+			}
+			return pages(...args);
+		});
+		const all = setup(google);
+		service = all.service;
+		id = (await service.start('u1', { countryKey: 'bh', cities: ['Sitra', 'Saar'], categories: ['gym', 'coach'], maxPlaces: 5000, useOsm: false })).jobId;
+		await new Promise(resolve => setTimeout(resolve, 150));
+		const job = await all.ended(id);
+		expect(job).toMatchObject({ status: 'done', stoppedByUser: false });
+		expect(new Set([...all.leads.rows.values()].map(l => l.phone)).size).toBe(all.leads.rows.size);
+		await expect(service.resumeJob(id, 'u2')).rejects.toThrow('Job not found');
 	});
 
 	it("cannot be stopped by someone else", async () => {
