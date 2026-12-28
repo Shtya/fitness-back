@@ -6,7 +6,7 @@ import { SIMILAR, similarity, wordCount } from './cs.arabic';
 import { Facts, FlowService } from './flow.service';
 import { ClaudeProvider, data } from './providers/ai.provider';
 import { QuranService } from './quran.service';
-import { audioHash, check, Content, contentHash, ContentInput, Issue, normalize, Platform, seconds, sourceLabel, sourceOk, spokenText, visualHash } from './script.logic';
+import { audioHash, check, Content, contentHash, ContentInput, Issue, normalize, Platform, seconds, sourceLabel, sourceOk, spokenText, strayQuran, visualHash } from './script.logic';
 import { SettingsService } from './settings.service';
 
 export const ACTIONS: Record<string, string> = {
@@ -86,7 +86,7 @@ export class ScriptsService {
 			prompt: [ACTIONS[action], data('الفكرة', { title: f.idea.title, description: f.idea.description, notes: f.idea.notes }),
 				...sources.map((s, i) => data(`S${i + 1}`, { type: s.kind, title: s.title, text: s.body, narrator: s.narrator, reference: s.reference, grade: s.grade, notes: s.notes })),
 				f.content && action !== 'write' ? data('النص الحالي', { hooks: f.content.hooks, scenes: f.content.scenes.map(s => ({ role: s.role, say: ['ayah', 'hadith'].includes(s.role) ? '' : s.say, show: s.show, sourceId: label(s.sourceId), query: s.query })), captions: f.content.captions, hashtags: f.content.hashtags }) : ''].filter(Boolean).join('\n\n'),
-			demo: () => demoScript(f.idea.title, sources, action, f.content),
+			demo: () => demoScript(strayQuran(f.idea.title.replace(/["«“][^"»”]*["»”]/g, ' '), { ayahs: sources.filter(s => s.kind === 'ayah'), quran: this.quran }, true) ? '' : f.idea.title, sources, action, f.content),
 		});
 		if (!value.enough) return { enough: false, message: `المصدر مش كافي. ${value.missing}`.trim() };
 		const base = action === 'new_hook' && f.content ? { ...f.content, hooks: value.hooks, hook: 0 } : { hooks: value.hooks, hook: 0, captions: value.captions, hashtags: value.hashtags.slice(0, 5), scenes: value.scenes.map(s => ({ ...s, sourceId: sources[Number(/^S(\d+)$/.exec(s.sourceId)?.[1]) - 1]?.id || null })).filter(s => !['ayah', 'hadith'].includes(s.role) || s.sourceId) };
@@ -169,5 +169,5 @@ function demoScript(title: string, sources: Row[], action: string, now: Content 
 	if (action !== 'shorter') scenes.push({ role: 'body', say: 'لما تحط مفتاح الكتابة، المساعد هيقرا المصدر اللي راجعته بس، ويشرح المعنى منه بكلام مصري بسيط ومحترم.', show: 'المعنى من المصدر بس', sourceId: '', query: 'open book warm light' });
 	scenes.push({ role: 'body', say: 'وكل جملة هتلاقيها قدامك تعدلها براحتك، وترجع لأي نسخة قديمة وقت ما تحب.', show: 'عدّل براحتك', sourceId: '', query: 'hand writing paper' });
 	scenes.push({ role: 'application', say: 'جرب النهارده حاجة واحدة صغيرة: اقرا المصدر بنفسك مرة، واكتب المعنى اللي وصلك في سطر.', show: 'اكتب المعنى في سطر', sourceId: '', query: 'calm sunrise field' });
-	return { enough: true, missing: '', hooks: action === 'new_hook' ? hooks : hooks, scenes, captions: now && action !== 'write' ? now.captions : { tiktok: `${clean}. فيديو تجريبي.`, instagram: `${clean}. فيديو تجريبي من الاستوديو.`, facebook: `${clean}.\nده وصف تجريبي أطول شوية لفيسبوك. إيه المعنى اللي وصلك؟` }, hashtags: ['زيتون', 'معاني', 'تجريبي'] };
+	return { enough: true, missing: '', hooks: action === 'new_hook' ? hooks : hooks, scenes, captions: now && !['write', 'rewrite'].includes(action) ? now.captions : { tiktok: `${clean}. فيديو تجريبي.`, instagram: `${clean}. فيديو تجريبي من الاستوديو.`, facebook: `${clean}.\nده وصف تجريبي أطول شوية لفيسبوك. إيه المعنى اللي وصلك؟` }, hashtags: ['زيتون', 'معاني', 'تجريبي'] };
 }

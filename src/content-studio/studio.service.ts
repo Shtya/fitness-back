@@ -13,6 +13,7 @@ import { BufferProvider } from './providers/publish.provider';
 import { LocalRenderProvider } from './providers/render.provider';
 import { ElevenLabsProvider } from './providers/voice.provider';
 import { PublishService } from './publish.service';
+import { sourceGaps } from './script.logic';
 import { SettingsService } from './settings.service';
 
 @Injectable()
@@ -95,6 +96,6 @@ export class StudioService {
 		const f = await this.flow.facts(id);
 		if (f.stage !== f.idea.stage) await this.flow.settle(id);
 		const series = f.idea.series_id ? await this.store.one('cs_series', { id: f.idea.series_id }) : null;
-		return { idea: { ...f.idea, stage: f.stage }, series, sources: f.sources, audio: f.audio, scriptApproved: Boolean(f.scriptApproval), videoApproved: Boolean(f.videoApproval), jobs: await this.jobs.active(id) };
+		return { idea: { ...f.idea, stage: f.stage }, series, sources: f.sources.map((s): Row => ({ ...s, gaps: sourceGaps(s) })), audio: f.audio, scriptApproved: Boolean(f.scriptApproval), videoApproved: Boolean(f.videoApproval), jobs: await this.jobs.active(id) };
 	}
 }

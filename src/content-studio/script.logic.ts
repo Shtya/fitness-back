@@ -87,7 +87,7 @@ const PROPHETIC = re('(?:قال (?:رسول الله|النبي|الرسول)|ع
 /** Questions that ask for a ruling are for scholars, not for a video. */
 export const needsScholar = (t: string) => FATWA.test(plain(t)) || re('(?:ينفع اصلي|صلاتي|صيامي|كفاره|طلاق|ميراث|زكاه|فديه|ربا)').test(plain(t));
 
-function strayQuran(raw: string, c: { ayahs: Row[]; quran: QuranService }, voiced: boolean) {
+export function strayQuran(raw: string, c: { ayahs: Row[]; quran: QuranService }, voiced: boolean) {
 	let left = raw;
 	if (!voiced) for (const a of c.ayahs) if (a.body) left = left.split(a.body).join(' ');
 	if (/[﴿﴾]/.test(left)) return true;
@@ -114,10 +114,10 @@ export function check(c: Content, sources: Row[], ctx: { quran: QuranService; ba
 	const hadiths = sources.filter(s => s.kind === 'hadith');
 	const bodies = sources.map(s => plain(s.body || ''));
 
-	const fields: { raw: string; voiced: boolean; scene?: string }[] = [
+	const fields: { raw: string; voiced: boolean; scene?: string; at?: string }[] = [
 		...c.scenes.filter(s => s.role !== 'hadith').flatMap(s => [{ raw: s.say, voiced: true, scene: s.id }, { raw: s.show, voiced: false, scene: s.id }]),
-		...c.hooks.map(raw => ({ raw, voiced: true })),
-		...Object.values(c.captions).map(raw => ({ raw, voiced: false })),
+		...c.hooks.map((raw, n) => ({ raw, voiced: true, at: `البداية ${n + 1}` })),
+		...Object.entries(c.captions).map(([k, raw]) => ({ raw, voiced: false, at: `وصف ${{ tiktok: 'تيك توك', facebook: 'فيسبوك', instagram: 'إنستجرام' }[k] || k}` })),
 	];
 	for (const s of c.scenes) {
 		if (s.role === 'ayah' && !ayahs.some(a => a.id === s.sourceId)) add('block', 'ayah_unlinked', 'مشهد الآية لازم يبقى مربوط بآية من مصادر الفكرة.', s.id);
@@ -127,16 +127,17 @@ export function check(c: Content, sources: Row[], ctx: { quran: QuranService; ba
 	}
 	for (const f of fields) {
 		if (!f.raw) continue;
+		const note = (level: Issue['level'], code: string, message: string, scene?: string) => add(level, code, f.at ? `${message} (في ${f.at})` : message, scene);
 		const p = plain(f.raw);
-		if (strayQuran(f.raw, { ayahs, quran: ctx.quran }, f.voiced)) add('block', f.voiced ? 'quran_in_voice' : 'quran_retyped', f.voiced ? 'في نص قرآني جوه الكلام المنطوق. شيله من الكلام وحطه كمشهد آية، عشان القرآن مايتقريش بصوت AI.' : 'في نص قرآني مكتوب بالإيد. استخدم مشهد آية عشان النص ييجي من المصدر زي ما هو.', f.scene);
-		for (const m of f.raw.matchAll(/[«"“]([^»"”]{8,})[»"”]/g)) if (wordCount(m[1]) >= 4 && !bodies.some(b => b.includes(plain(m[1])))) add('block', 'quote_unsourced', `الاقتباس "${m[1].slice(0, 60)}" مش موجود بنصه في المصادر المربوطة.`, f.scene);
-		if (PROPHETIC.test(p) && !hadiths.length) add('block', 'hadith_unsourced', 'الكلام منسوب للنبي ﷺ ومفيش حديث مربوط بالفكرة.', f.scene);
-		if (HEALTH.test(p)) add('warn', 'health', 'ممكن يتفهم كادعاء صحي أو علاج. راجعه أو شيله.', f.scene);
-		if (FATWA.test(p)) add('warn', 'fatwa', 'فيه كلمة حكم شرعي. اتأكد إنها مش فتوى.', f.scene);
-		if (DIVISIVE.test(p)) add('warn', 'divisive', 'ممكن يفتح خلاف مذهبي أو سياسي.', f.scene);
-		if (PRESSURE.test(p)) add('warn', 'pressure', 'أسلوب ضغط على المشاهد عشان ينشر. غيّره لدعوة هادية.', f.scene);
-		if (GUARANTEE.test(p)) add('warn', 'guarantee', 'ربط الدين بجودة المنتج. افصل بينهم.', f.scene);
-		for (const b of ctx.banned || []) if (plain(b) && re(plain(b)).test(p)) add('warn', 'banned', `فيه كلمة من الممنوعات: ${b}`, f.scene);
+		if (strayQuran(f.raw, { ayahs, quran: ctx.quran }, f.voiced)) note('block', f.voiced ? 'quran_in_voice' : 'quran_retyped', f.voiced ? 'في نص قرآني جوه الكلام المنطوق. شيله من الكلام وحطه كمشهد آية، عشان القرآن مايتقريش بصوت AI.' : 'في نص قرآني مكتوب بالإيد. استخدم مشهد آية عشان النص ييجي من المصدر زي ما هو.', f.scene);
+		for (const m of f.raw.matchAll(/[«"“]([^»"”]{8,})[»"”]/g)) if (wordCount(m[1]) >= 4 && !bodies.some(b => b.includes(plain(m[1])))) note('block', 'quote_unsourced', `الاقتباس "${m[1].slice(0, 60)}" مش موجود بنصه في المصادر المربوطة.`, f.scene);
+		if (PROPHETIC.test(p) && !hadiths.length) note('block', 'hadith_unsourced', 'الكلام منسوب للنبي ﷺ ومفيش حديث مربوط بالفكرة.', f.scene);
+		if (HEALTH.test(p)) note('warn', 'health', 'ممكن يتفهم كادعاء صحي أو علاج. راجعه أو شيله.', f.scene);
+		if (FATWA.test(p)) note('warn', 'fatwa', 'فيه كلمة حكم شرعي. اتأكد إنها مش فتوى.', f.scene);
+		if (DIVISIVE.test(p)) note('warn', 'divisive', 'ممكن يفتح خلاف مذهبي أو سياسي.', f.scene);
+		if (PRESSURE.test(p)) note('warn', 'pressure', 'أسلوب ضغط على المشاهد عشان ينشر. غيّره لدعوة هادية.', f.scene);
+		if (GUARANTEE.test(p)) note('warn', 'guarantee', 'ربط الدين بجودة المنتج. افصل بينهم.', f.scene);
+		for (const b of ctx.banned || []) if (plain(b) && re(plain(b)).test(p)) note('warn', 'banned', `فيه كلمة من الممنوعات: ${b}`, f.scene);
 	}
 	const count = wordCount(spokenText(c));
 	if (count < 60 || count > 90) add('warn', 'length', `النص ${count} كلمة. الأنسب من 60 لـ90.`);
