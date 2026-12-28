@@ -9,6 +9,7 @@ import {
 } from '../entities/meta-whatsapp.entity';
 import { isWithinCustomerCareWindow, bestMessageTimestamp, normalizeWaId, CUSTOMER_CARE_WINDOW_MS } from './meta-whatsapp-crypto.service';
 import { MetaWhatsAppConfigService } from './meta-whatsapp-config.service';
+import { MetaWhatsAppLabelsService } from './meta-whatsapp-labels.service';
 
 @Injectable()
 export class MetaWhatsAppConversationsService {
@@ -20,6 +21,7 @@ export class MetaWhatsAppConversationsService {
 		@InjectRepository(FitnessLead)
 		private readonly leadRepo: Repository<FitnessLead>,
 		private readonly configService: MetaWhatsAppConfigService,
+		private readonly labels: MetaWhatsAppLabelsService,
 	) {}
 
 	private async ownerConfigId(userId: string) {
@@ -27,10 +29,11 @@ export class MetaWhatsAppConversationsService {
 		return cfg.id;
 	}
 
-	async list(userId: string, q?: string, limit = 50, filter?: string) {
+	async list(userId: string, q?: string, limit = 50, filter?: string, labelId?: string) {
 		const configId = await this.ownerConfigId(userId);
 		const normalizedFilter = String(filter || 'all').trim().toLowerCase();
 		const maxLimit =
+			labelId ||
 			normalizedFilter === 'replied' ||
 			normalizedFilter === 'window24h' ||
 			normalizedFilter === 'unreplied'
@@ -48,6 +51,10 @@ export class MetaWhatsAppConversationsService {
 				`(LOWER(COALESCE(c.display_name, '')) LIKE :term OR LOWER(COALESCE(c.business_name, '')) LIKE :term OR c.wa_id LIKE :digits)`,
 				{ term, digits: `%${q.replace(/\D/g, '')}%` },
 			);
+		}
+
+		if (labelId) {
+			qb.andWhere(`EXISTS (SELECT 1 FROM meta_whatsapp_conversation_labels cl WHERE cl.conversation_id = c.id AND cl.label_id = :labelId)`, { labelId });
 		}
 
 		if (normalizedFilter === 'unread') {
@@ -84,13 +91,35 @@ export class MetaWhatsAppConversationsService {
 		}
 
 		const rows = await qb.getMany();
-		const repliedIds =
-			normalizedFilter === 'replied'
-				? new Set(rows.map(c => c.id))
-				: await this.findRepliedToTemplateIds(rows.map(c => c.id));
-		return rows.map(c =>
-			this.serializeConversation(c, { repliedToTemplate: repliedIds.has(c.id) }),
+		const ids = rows.map(c => c.id);
+		const [repliedIds, labelIds, lastSent] = await Promise.all([
+			normalizedFilter === 'replied' ? new Set(ids) : this.findRepliedToTemplateIds(ids),
+			this.labels.idsByConversation(ids),
+			this.lastSentStatuses(ids),
+		]);
+		return rows.map(c => ({
+			...this.serializeConversation(c, { repliedToTemplate: repliedIds.has(c.id) }),
+			labelIds: labelIds.get(c.id) || [],
+			lastMessageStatus: lastSent.get(c.id) || null,
+		}));
+	}
+
+	/** Where our message got to, for the chats whose last message is ours. */
+	private async lastSentStatuses(conversationIds: string[]) {
+		if (!conversationIds.length) return new Map<string, string>();
+		const rows: Array<{ id: string; status: string }> = await this.messageRepo.query(
+			`SELECT c.id, m.status
+			 FROM unnest($1::uuid[]) AS c(id)
+			 CROSS JOIN LATERAL (
+				SELECT direction, status FROM meta_whatsapp_messages
+				WHERE conversation_id = c.id
+				ORDER BY created_at DESC
+				LIMIT 1
+			 ) m
+			 WHERE m.direction = $2`,
+			[conversationIds, MetaWaMessageDirection.OUTBOUND],
 		);
+		return new Map(rows.map(row => [row.id, row.status]));
 	}
 
 	async filterCounts(userId: string) {
@@ -132,6 +161,7 @@ export class MetaWhatsAppConversationsService {
 			replied,
 			window24h,
 			unreplied,
+			labels,
 		] = await Promise.all([
 			base().getCount(),
 			base().andWhere('c.unread_count > 0').getCount(),
@@ -146,6 +176,7 @@ export class MetaWhatsAppConversationsService {
 				.andWhere(`c.last_inbound_at > NOW() - INTERVAL '24 hours'`)
 				.getCount(),
 			unrepliedQb.getCount(),
+			this.labels.listForConfig(configId),
 		]);
 
 		return {
@@ -157,6 +188,7 @@ export class MetaWhatsAppConversationsService {
 			replied: Number(replied) || 0,
 			window24h: Number(window24h) || 0,
 			unreplied: Number(unreplied) || 0,
+			labels,
 		};
 	}
 
@@ -222,7 +254,8 @@ export class MetaWhatsAppConversationsService {
 		const configId = await this.ownerConfigId(userId);
 		const conversation = await this.findEntity(conversationId, configId);
 		await this.syncLastInboundAt(conversation);
-		return this.toConversationDto(conversation);
+		const labelIds = await this.labels.idsByConversation([conversation.id]);
+		return { ...(await this.toConversationDto(conversation)), labelIds: labelIds.get(conversation.id) || [] };
 	}
 
 	async syncLastInboundAtById(conversationId: string) {

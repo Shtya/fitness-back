@@ -20,6 +20,7 @@ import {
 import { CheckMetaBulkPhonesDto, StartMetaBulkDto } from '../dto/meta-whatsapp.dto';
 import { normalizeWaId } from './meta-whatsapp-crypto.service';
 import { MetaWhatsAppConfigService } from './meta-whatsapp-config.service';
+import { MetaWhatsAppLabelsService } from './meta-whatsapp-labels.service';
 import { MetaWhatsAppMessagingService } from './meta-whatsapp-messaging.service';
 import { MetaWhatsAppActivityService } from './meta-whatsapp-activity.service';
 
@@ -56,12 +57,15 @@ export class MetaWhatsAppBulkService {
 		private readonly configService: MetaWhatsAppConfigService,
 		private readonly messaging: MetaWhatsAppMessagingService,
 		private readonly activity: MetaWhatsAppActivityService,
+		private readonly labels: MetaWhatsAppLabelsService,
 	) {}
 
 	async start(userId: string, dto: StartMetaBulkDto) {
 		const runtime = await this.configService.requireRuntime(userId, { requireEnabled: true });
 		const templateName = String(dto.templateName || '').trim();
 		if (!templateName) throw new BadRequestException('Template name is required');
+
+		if (dto.labelId) await this.labels.findOwned(runtime.config.id, dto.labelId);
 
 		const jobId = String(dto.jobId || '').trim();
 		const hasRecipients = Boolean(dto.recipients?.length);
@@ -94,6 +98,7 @@ export class MetaWhatsAppBulkService {
 			templateComponents: {
 				static: dto.components || null,
 				variableMap: dto.variableMap || null,
+				labelId: dto.labelId || null,
 			},
 			totalCount: recipients.length,
 			skippedCount: toSkip.length,
@@ -395,6 +400,7 @@ export class MetaWhatsAppBulkService {
 							await this.itemRepo.save(item);
 							await this.jobRepo.increment({ id: fresh.id }, 'sentCount', 1);
 							fresh.sentCount = Number(fresh.sentCount || 0) + 1;
+							await this.addToCategory(fresh, message.conversationId);
 						} catch (error) {
 							const errMsg =
 								error instanceof Error ? error.message : 'Send failed';
@@ -557,6 +563,17 @@ export class MetaWhatsAppBulkService {
 		}
 
 		return contacted;
+	}
+
+	/** The message is already out: a problem here must not count it as failed or send it twice. */
+	private async addToCategory(job: MetaWhatsAppBulkJob, conversationId: string) {
+		const labelId = job.templateComponents?.labelId;
+		if (!labelId) return;
+		try {
+			await this.labels.addToConversation(job.configId, conversationId, labelId);
+		} catch (err: any) {
+			this.logger.warn(`Could not add the chat to its category: ${err?.message || err}`);
+		}
 	}
 
 	private isRetryable(error: unknown) {

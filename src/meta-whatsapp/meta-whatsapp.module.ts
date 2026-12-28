@@ -11,6 +11,9 @@ import {
 	MetaWhatsAppMessage,
 	MetaWhatsAppQuickReply,
 } from './entities/meta-whatsapp.entity';
+import { MetaWhatsAppConversationLabel, MetaWhatsAppLabel } from './entities/meta-whatsapp-label.entity';
+import { MetaWhatsAppLabelsController } from './controllers/meta-whatsapp-labels.controller';
+import { MetaWhatsAppLabelsService } from './services/meta-whatsapp-labels.service';
 import { MetaWhatsAppController } from './controllers/meta-whatsapp.controller';
 import { MetaWhatsAppWebhookController } from './controllers/meta-whatsapp-webhook.controller';
 import { MetaWhatsAppCryptoService } from './services/meta-whatsapp-crypto.service';
@@ -36,16 +39,19 @@ import { MetaWhatsAppTranslateService } from './services/meta-whatsapp-translate
 			MetaWhatsAppBulkItem,
 			MetaWhatsAppActivityLog,
 			MetaWhatsAppQuickReply,
+			MetaWhatsAppLabel,
+			MetaWhatsAppConversationLabel,
 			FitnessLead,
 			User,
 		]),
 	],
-	controllers: [MetaWhatsAppController, MetaWhatsAppWebhookController],
+	controllers: [MetaWhatsAppController, MetaWhatsAppLabelsController, MetaWhatsAppWebhookController],
 	providers: [
 		MetaWhatsAppCryptoService,
 		MetaWhatsAppCloudApiService,
 		MetaWhatsAppConfigService,
 		MetaWhatsAppActivityService,
+		MetaWhatsAppLabelsService,
 		MetaWhatsAppConversationsService,
 		MetaWhatsAppMessagingService,
 		MetaWhatsAppWebhookService,
