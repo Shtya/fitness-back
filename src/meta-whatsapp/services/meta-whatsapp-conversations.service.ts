@@ -372,6 +372,23 @@ export class MetaWhatsAppConversationsService {
 		};
 	}
 
+	async lastInboundWamid(userId: string, conversationId: string) {
+		await this.findEntity(conversationId, await this.ownerConfigId(userId));
+		const last = await this.messageRepo.findOne({
+			where: { conversationId, direction: MetaWaMessageDirection.INBOUND },
+			order: { createdAt: 'DESC' },
+		});
+		return last?.wamid || null;
+	}
+
+	/** Puts the chat back in "unread" as a reminder. Only this inbox changes: Meta has no way to undo a read receipt. */
+	async markUnread(userId: string, conversationId: string) {
+		const c = await this.findEntity(conversationId, await this.ownerConfigId(userId));
+		c.unreadCount = Math.max(1, c.unreadCount || 0);
+		await this.conversationRepo.update({ id: c.id }, { unreadCount: c.unreadCount });
+		return this.toConversationDto(c);
+	}
+
 	async setFavorite(userId: string, conversationId: string, isFavorite: boolean) {
 		const c = await this.findEntity(conversationId, await this.ownerConfigId(userId));
 		c.isFavorite = Boolean(isFavorite);

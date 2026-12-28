@@ -822,6 +822,16 @@ export class MetaWhatsAppCloudApiService {
 		);
 	}
 
+	/** Meta ties the typing indicator to a received message, and marks that message as read with it. */
+	async showTyping(accessToken: string, phoneNumberId: string, messageId: string) {
+		return this.request('POST', `/${phoneNumberId}/messages`, accessToken, {
+			messaging_product: 'whatsapp',
+			status: 'read',
+			message_id: messageId,
+			typing_indicator: { type: 'text' },
+		});
+	}
+
 	async getMediaUrl(accessToken: string, mediaId: string) {
 		return this.request<{ url?: string; mime_type?: string; file_size?: number }>(
 			'GET',
