@@ -13,6 +13,7 @@ export const SETTINGS = {
 	calendar: z.object({ hijriOffset: z.number().int().min(-2).max(2), season: z.object({ from: z.string().regex(/^\d\d-\d\d$/), to: z.string().regex(/^\d\d-\d\d$/) }) }),
 	voice: z.object({ voiceId: z.string().max(60).nullable(), voiceName: z.string().max(120).nullable(), model: z.string().regex(/^[a-z0-9_.-]{3,60}$/), stability: z.number().min(0).max(1), similarity: z.number().min(0).max(1), style: z.number().min(0).max(1), speed: z.number().min(0.7).max(1.2) }),
 	publish: z.object({ organizationId: z.string().max(60).nullable(), channels: z.object({ tiktok: z.string().max(60).nullable(), facebook: z.string().max(60).nullable(), instagram: z.string().max(60).nullable() }) }),
+	flow: z.object({ voice: z.enum(['ai', 'mine']) }),
 	waitlist: z.object({ enabled: z.boolean(), headline: z.string().trim().min(3).max(120), intro: z.string().trim().max(400), consent: z.string().trim().min(10).max(400) }),
 };
 export type SettingKey = keyof typeof SETTINGS;
@@ -23,6 +24,7 @@ export const DEFAULTS: { [K in SettingKey]: z.infer<(typeof SETTINGS)[K]> } = {
 	calendar: { hijriOffset: 0, season: { from: '10-01', to: '12-31' } },
 	voice: { voiceId: null, voiceName: null, model: 'eleven_v4', stability: 0.5, similarity: 0.75, style: 0, speed: 1 },
 	publish: { organizationId: null, channels: { tiktok: null, facebook: null, instagram: null } },
+	flow: { voice: 'ai' },
 	waitlist: { enabled: false, headline: 'زيت زيتون بحكاية', intro: 'بنجهز زيت زيتون بكر ممتاز. سيب اسمك ورقمك أو إيميلك، وأول ما نبدأ هنقولك.', consent: 'موافق إنكم تحفظوا اسمي ووسيلة التواصل دي عشان تبلغوني ببداية البيع بس. أقدر أمسح بياناتي في أي وقت.' },
 };
 
@@ -35,6 +37,8 @@ export const PROMPTS: Record<string, { title: string; body: string }> = {
 	ideas: { title: 'اقتراح الأفكار', body: `اقترح أفكار فيديوهات قصيرة لناس مصريين وعرب. كل فكرة سؤال أو معلومة واحدة واضحة، تتشرح في 40 ثانية، وينفع نلاقي لها مصدر موثوق.
 ابعد عن المكرر والمواضيع الخلافية. اكتب في "المصدر المقترح" فين ندور (سورة، باب، كتاب)، من غير ما تكتب نص آية أو حديث.` },
 	review: { title: 'فحص النص قبل الموافقة', body: `راجع السكريبت قدام المصادر المرفقة بس. طلّع أي جملة فيها معلومة مش موجودة في المصادر، أو ادعاء صحي، أو حكم شرعي، أو مبالغة. لو كله سليم رجّع قائمة فاضية.` },
+	research: { title: 'البحث عن المصادر', body: `إنت باحث بيدور على مراجع موثوقة لفيديو قصير. حدد كلمات بحث بسيطة ومباشرة، واختار النتايج اللي بتشرح الفكرة نفسها بس.
+لو الفكرة عن القرآن اكتب أرقام السورة والآية بس من غير نص. لو مش متأكد من الرقم سيبه فاضي.` },
 };
 
 @Injectable()

@@ -18,6 +18,7 @@ import { IdeasService } from './ideas.service';
 import { JobsService } from './jobs.service';
 import { LaunchService } from './launch.service';
 import { MediaService } from './media.service';
+import { PipelineService } from './pipeline.service';
 import { ElevenLabsProvider } from './providers/voice.provider';
 import { ProviderError } from './providers/types';
 import { PublishService } from './publish.service';
@@ -63,7 +64,7 @@ const png = (res: any, body: Buffer) => res.setHeader('Content-Type', 'image/png
 export class ContentStudioController {
 	constructor(
 		private readonly store: CsStore, private readonly studio: StudioService, private readonly ideas: IdeasService, private readonly sources: SourcesService, private readonly quran: QuranService, private readonly scripts: ScriptsService, private readonly settings: SettingsService,
-		private readonly voice: VoiceService, private readonly voices: ElevenLabsProvider, private readonly media: MediaService, private readonly video: VideoService, private readonly publish: PublishService, private readonly jobs: JobsService, private readonly growth: GrowthService, private readonly launch: LaunchService, private readonly backup: BackupService,
+		private readonly voice: VoiceService, private readonly voices: ElevenLabsProvider, private readonly media: MediaService, private readonly video: VideoService, private readonly publish: PublishService, private readonly jobs: JobsService, private readonly growth: GrowthService, private readonly launch: LaunchService, private readonly backup: BackupService, private readonly flow: PipelineService,
 	) {}
 
 	/* Home */
@@ -85,6 +86,11 @@ export class ContentStudioController {
 	@Post('ideas/:id/move') @HttpCode(200) move(@Req() r: any, @id() i: string, @Body() b: any) { return this.ideas.move(actor(r), i, b); }
 	@Post('ideas/:id/retry') @HttpCode(200) retry(@Req() r: any, @id() i: string) { return this.jobs.retry(actor(r), i); }
 	@Post('ideas/:id/derive') derive(@Req() r: any, @id() i: string, @Body() b: any) { return this.growth.derive(actor(r), i, b); }
+
+	/* The one-page flow: start or carry on, approve the text, and see what every agent did */
+	@Post('ideas/:id/run') @HttpCode(200) run(@Req() r: any, @id() i: string) { return this.flow.run(actor(r), i); }
+	@Post('ideas/:id/go') @HttpCode(200) go(@Req() r: any, @id() i: string, @Body() b: any) { return this.flow.approve(actor(r), i, b); }
+	@Get('ideas/:id/log') log(@id() i: string) { return this.flow.log(i); }
 
 	/* Sources */
 	@Get('quran/surahs') surahs() { return this.quran.list(); }
@@ -114,8 +120,8 @@ export class ContentStudioController {
 	@Delete('pronunciations/:id') @HttpCode(204) removeWord(@id() i: string) { return this.store.remove('cs_pronunciations', i); }
 	@Post('ideas/:id/voice/estimate') @HttpCode(200) estimate(@id() i: string, @Body() b: any) { return this.voice.estimate(i, b); }
 	@Post('ideas/:id/voice') speak(@Req() r: any, @id() i: string, @Body() b: any) { return this.voice.generate(actor(r), i, b); }
-	@Post('ideas/:id/voice/none') @HttpCode(200) silent(@Req() r: any, @id() i: string) { return this.voice.silent(actor(r), i); }
-	@Post('ideas/:id/voice/upload') @UseInterceptors(upload(40)) uploadVoice(@Req() r: any, @id() i: string, @UploadedFile() f: any, @Body('sceneId') scene?: string) { return using(f, x => this.voice.upload(actor(r), i, x, scene || undefined)); }
+	@Post('ideas/:id/voice/none') @HttpCode(200) async silent(@Req() r: any, @id() i: string) { const v = await this.voice.silent(actor(r), i); await this.flow.next(i); return v; }
+	@Post('ideas/:id/voice/upload') @UseInterceptors(upload(40)) async uploadVoice(@Req() r: any, @id() i: string, @UploadedFile() f: any, @Body('sceneId') scene?: string) { const v = await using(f, x => this.voice.upload(actor(r), i, x, scene || undefined)); await this.flow.next(i); return v; }
 	@Post('ideas/:id/voice/:scene/redo') @HttpCode(200) redo(@Req() r: any, @id() i: string, @Param('scene') s: string) { return this.voice.redo(actor(r), i, s); }
 	@Get('ideas/:id/voice/:scene') async sound(@id() i: string, @Param('scene') s: string, @Res() res: any) { send(res, await this.voice.sound(i, s)); }
 

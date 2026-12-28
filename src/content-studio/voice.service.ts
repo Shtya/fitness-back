@@ -47,6 +47,14 @@ export class VoiceService implements OnModuleInit {
 		return { chars, freshChars: fresh, usd: this.provider.price(fresh, v.model), live: this.provider.health().live };
 	}
 
+	/** The saved voice when it can still be used, otherwise the first one available. */
+	async choice() {
+		const saved = await this.settings.get('voice');
+		const list = await this.provider.voices();
+		const v = list.find(x => x.id === saved.voiceId) || list[0] || fail('no_voice', 'مفيش صوت متاح على الحساب. اختار صوت من الإعدادات أو ارفع تسجيل.');
+		return { voiceId: v.id, voiceName: v.name };
+	}
+
 	private async ready(ideaId: string) {
 		const f = await this.flow.facts(ideaId);
 		if (!f.scriptApproval || !f.content) fail('script_not_approved', 'الصوت بيتعمل بعد ما توافق على النص.');
@@ -62,6 +70,7 @@ export class VoiceService implements OnModuleInit {
 		const f = await this.ready(ideaId);
 		const saved = await this.settings.get('voice');
 		const v = parse(Voice, { ...saved, ...(body as any) });
+		v.model = this.provider.modelFor(v.voiceId, v.model);
 		const audio = await this.fresh(actor, f, { mode: 'ai', voice: v, segments: this.spoken(f).map(s => ({ ...s, file: null, durationMs: 0, words: [], status: 'pending' })) });
 		await this.settings.raw('voice', { ...saved, ...v });
 		await this.jobs.add(actor, 'voice', { ideaId, refId: audio.id });
@@ -69,16 +78,43 @@ export class VoiceService implements OnModuleInit {
 		return { audio, stage: await this.flow.settle(ideaId) };
 	}
 
+	/** The rule holds here too, whatever was approved: a verse is never sent to an AI voice. */
+	private noVerse(said: string) { if (this.quran.quotes(said).length || /[﴿﴾]/.test(said)) fail('quran_in_voice', 'في نص قرآني جوه الكلام المنطوق، والقرآن مايتقريش بصوت AI. حطه كمشهد آية.', 422); }
+
+	/** One request for the whole text, cut at its pauses. */
+	private async reading(audio: Row, segments: Segment[], dict: any[], ctx: JobContext) {
+		for (const s of segments) this.noVerse(s.text);
+		const said = segments.map(s => pronounce(s.text, dict).spoken).join('\n\n');
+		// Asking again for the same text means the last reading was not liked, so it is a new one.
+		const takes = await this.store.find('cs_audio', { idea_id: audio.idea_id, spoken_hash: audio.spoken_hash, status: 'ready' });
+		const hash = this.key(`${said}|${takes.length}`, audio.voice);
+		let hit = await this.store.one('cs_voice_cache', { hash }, 'hash');
+		if (!hit || !this.files.exists(hit.file)) {
+			await ctx.progress(20, 'بيسجل النص كله مرة واحدة');
+			const r = await this.provider.speak({ text: said, voiceId: audio.voice.voiceId, model: audio.voice.model, settings: audio.voice, ideaId: audio.idea_id });
+			const file = await this.files.save('voice', r.ext, r.audio);
+			hit = await this.store.upsert('cs_voice_cache', { hash, file, duration_ms: (await probe(this.files.path(file))).durationMs, chars: said.length, demo: r.demo }, ['hash']);
+		}
+		if (await ctx.cancelled()) return;
+		const cut = await this.split(this.files.path(hit.file), hit.duration_ms, segments);
+		await this.finish(audio.id, cut.segments.map(s => ({ ...s, file: hit!.file, demo: hit!.demo, status: 'ready' })));
+	}
+	private async split(path: string, durationMs: number, says: { sceneId: string; text: string }[]) {
+		const log = await ffmpeg(['-i', path, '-af', 'silencedetect=noise=-34dB:d=0.22', '-f', 'null', '-'], { allowFail: true, timeoutMs: 60_000 });
+		const starts = [...log.matchAll(/silence_start: ([\d.]+)/g)].map(m => Number(m[1])), ends = [...log.matchAll(/silence_end: ([\d.]+)/g)].map(m => Number(m[1]));
+		return cutRecording(says, durationMs / 1000, starts.map((start, i) => ({ start, end: ends[i] ?? start })));
+	}
+
 	private async run(job: Row, ctx: JobContext) {
 		const audio = await this.store.get('cs_audio', job.ref_id);
 		const segments = audio.segments as Segment[];
 		const only: string[] | null = job.payload?.only || null;
 		const dict = (await this.dictionary()) as any[];
+		if (!only && this.provider.whole(audio.voice.voiceId)) return void (await this.reading(audio, segments, dict, ctx));
 		for (const [i, s] of segments.entries()) {
 			if (await ctx.cancelled()) return;
 			if (s.status === 'ready' && !only?.includes(s.sceneId)) continue;
-			// The rule holds here too, whatever was approved: a verse is never sent to an AI voice.
-			if (this.quran.quotes(s.text).length || /[﴿﴾]/.test(s.text)) fail('quran_in_voice', 'في نص قرآني جوه الكلام المنطوق، والقرآن مايتقريش بصوت AI. حطه كمشهد آية.', 422);
+			this.noVerse(s.text);
 			const { spoken, parts } = pronounce(s.text, dict);
 			// "Say it again" asks for a different take, so it gets its own saved file.
 			const take = only?.includes(s.sceneId) ? `|${job.id}` : '';
@@ -130,9 +166,7 @@ export class VoiceService implements OnModuleInit {
 			const file = await this.files.adopt('voice', info.ext, upload.path);
 			segments = f.audio!.segments.map((s: Segment) => (s.sceneId === sceneId ? { sceneId, text: s.text, file, durationMs: info.durationMs!, words: spread(s.text, info.durationMs! / 1000), status: 'ready' } : s));
 		} else {
-			const log = await ffmpeg(['-i', upload.path, '-af', 'silencedetect=noise=-34dB:d=0.22', '-f', 'null', '-'], { allowFail: true, timeoutMs: 60_000 });
-			const starts = [...log.matchAll(/silence_start: ([\d.]+)/g)].map(m => Number(m[1])), ends = [...log.matchAll(/silence_end: ([\d.]+)/g)].map(m => Number(m[1]));
-			const cut = cutRecording(says, info.durationMs! / 1000, starts.map((start, i) => ({ start, end: ends[i] ?? start })));
+			const cut = await this.split(upload.path, info.durationMs!, says);
 			const file = await this.files.adopt('voice', info.ext, upload.path);
 			segments = cut.segments.map(s => ({ ...s, file, status: 'ready' }));
 			message = cut.guessed ? `مالقيناش سكتة واضحة عند ${cut.guessed} جملة، فالتوقيت تقريبي. شوف المعاينة كويس.` : 'اتظبط التوقيت على السكتات اللي في التسجيل.';
@@ -147,6 +181,7 @@ export class VoiceService implements OnModuleInit {
 	async sample(body: unknown) {
 		const saved = await this.settings.get('voice');
 		const v = parse(Voice, { ...saved, ...(body as any) });
+		v.model = this.provider.modelFor(v.voiceId, v.model);
 		const line = 'أهلا بيك. دي عينة قصيرة من الصوت عشان تسمعه قبل ما تختاره.';
 		const hash = this.key(line, v);
 		let hit = await this.store.one('cs_voice_cache', { hash }, 'hash');

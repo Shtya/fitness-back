@@ -10,6 +10,9 @@ import { IdeasService } from './ideas.service';
 import { JobsService } from './jobs.service';
 import { LaunchService } from './launch.service';
 import { MediaService } from './media.service';
+import { PipelineService } from './pipeline.service';
+import { ResearchService } from './research.service';
+import { GeminiClient } from './providers/gemini';
 import { NotifyService } from './notify.service';
 import { ClaudeProvider } from './providers/ai.provider';
 import { MediaProviders } from './providers/media.provider';
@@ -27,7 +30,7 @@ import { TelegramService } from './telegram.service';
 import { VideoService } from './video.service';
 import { VoiceService } from './voice.service';
 
-export const CS_PROVIDERS = [CsStore, SettingsService, FlowService, QuranService, FilesService, NotifyService, JobsService, ClaudeProvider, ElevenLabsProvider, MediaProviders, BufferProvider, LocalRenderProvider, IdeasService, ScriptsService, SourcesService, VoiceService, MediaService, VideoService, PublishService, GrowthService, LaunchService, BackupService, StudioService, TelegramService, SeedService, ContentStudioCron];
+export const CS_PROVIDERS = [CsStore, SettingsService, FlowService, QuranService, FilesService, NotifyService, JobsService, GeminiClient, ClaudeProvider, ElevenLabsProvider, MediaProviders, BufferProvider, LocalRenderProvider, IdeasService, ScriptsService, SourcesService, VoiceService, MediaService, VideoService, PublishService, ResearchService, PipelineService, GrowthService, LaunchService, BackupService, StudioService, TelegramService, SeedService, ContentStudioCron];
 
 /** The content studio of the olive oil brand. Stands alone: no other module uses it and it changes no other table. */
 @Module({ controllers: [ContentStudioController, OliveWaitlistController], providers: CS_PROVIDERS })

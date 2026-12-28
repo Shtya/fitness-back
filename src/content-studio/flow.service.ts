@@ -44,7 +44,8 @@ export class FlowService {
 		if (idea.failure) return 'failed';
 		const sourced = sources.length > 0 && sources.every(sourceOk);
 		if (!version) return sourced ? 'ready' : sources.length || idea.wants_source ? 'needs_source' : 'idea';
-		if (!sourced) return 'needs_source';
+		// In the one-page flow the sources are reviewed together with the text.
+		if (!sourced) return idea.auto && sources.length && sources.every(s => !sourceGaps(s).length) ? 'script_review' : 'needs_source';
 		if (!scriptApproval) return 'script_review';
 		if (!audio) return 'script_approved';
 		if (audio.status !== 'ready') return 'voice';

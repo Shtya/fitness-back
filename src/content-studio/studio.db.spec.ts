@@ -40,6 +40,8 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 	const checklist = { source: true, pronunciation: true, caption: true, aiLabel: true };
 	const stage = async (id: string) => (await get(`ideas/${id}`)).body.idea.stage;
 
+	let gemini: (b: any) => any = () => ({});
+
 	beforeAll(async () => {
 		const speech = (await tone(1.5, 220)).toString('base64');
 		mock = createServer((req, res) => {
@@ -50,6 +52,8 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 				calls.push({ path: req.url!, body, headers: req.headers });
 				const json = (v: any, code = 200) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(v)); };
 				if (req.url!.includes('/with-timestamps')) { const ch = [...body.text]; return json({ audio_base64: speech, alignment: { characters: ch, character_start_times_seconds: ch.map((_: any, i: number) => (i * 1.5) / ch.length), character_end_times_seconds: ch.map((_: any, i: number) => ((i + 1) * 1.5) / ch.length) } }); }
+				if (req.url!.startsWith('/w/api.php')) { const u = new URL(req.url!, 'http://x'); return json(u.searchParams.get('list') ? { query: { search: [{ pageid: 7 }] } } : { query: { pages: [{ title: 'زيت الزيتون', extract: 'زيت يستخرج من ثمار الزيتون. '.repeat(20) }] } }); }
+				if (req.url === '/v1beta/interactions') return json({ steps: [{ type: 'model_output', content: [gemini(body)] }] });
 				if (req.url === '/upload') return json({ id: 'asset1' });
 				if (req.url === '/buffer') return buffer.reply(body, json, res);
 				if (req.url!.includes('/getUpdates')) return json({ ok: true, result: telegram.splice(0) });
@@ -231,6 +235,80 @@ const safe = /@(127\.0\.0\.1|localhost):\d+\/\w*test\w*$/.test(url);
 		expect(Number((await q(`SELECT SUM(usd) AS s FROM cs_costs WHERE service = 'elevenlabs' AND NOT demo AND state = 'final'`))[0].s)).toBeGreaterThan(0);
 		expect(JSON.stringify([(await get('settings')).body, (await get('audit')).body, (await get('jobs')).body])).not.toContain('secret-key-123');
 		delete env.ELEVENLABS_API_KEY;
+	});
+
+	describe('One page: from an idea to a video', () => {
+		const answer = (b: any) => {
+			if (b.response_format.type === 'audio') return { type: 'audio', data: reading.toString('base64') };
+			const keys = Object.keys(b.response_format.schema.properties), t = b.input[0].content[0].text;
+			const long = 'الزيت ده بيتعصر من حبة الزيتون نفسها وبيتحفظ بعيد عن النور والحرارة عشان طعمه يفضل زي ما هو فترة أطول';
+			const v = keys.includes('wiki') ? { wiki: ['زيت الزيتون'], science: '', ayat: [{ surah: 95, from: 1, to: 1 }, { surah: 300, from: 1, to: 1 }], hadith: '' } : keys.includes('keep') ? { keep: ['w7', 'made-up'] } : keys.includes('notes') ? { notes: [] }
+				: { enough: true, missing: '', hooks: ['زيتك بيخسر طعمه فين', 'ب', 'ج'], scenes: [{ role: 'hook', say: 'x', show: 'x', sourceId: '', query: 'olive oil' }, ...[1, 2, 3].map(n => ({ role: 'body', say: `${long} ${n}`, show: 'النور عدو الزيت', sourceId: '', query: 'olive tree' })), { role: 'application', say: 'حط الإزازة النهارده في دولاب ضلمة', show: 'دولاب ضلمة', sourceId: '', query: 'kitchen' }], captions: { tiktok: 'أ', facebook: 'ب', instagram: 'ج' }, hashtags: ['زيت'] };
+			prompts.push(t);
+			return { type: 'text', text: JSON.stringify(v) };
+		};
+		let reading: Buffer, prompts: string[] = [];
+		beforeAll(async () => { reading = await tone(40, 220); gemini = answer; Object.assign(env, { GEMINI_API_KEY: 'gem-secret', GEMINI_BASE_URL: base, WIKIPEDIA_BASE_URL: base }); });
+		beforeEach(() => { calls.length = 0; prompts = []; });
+		afterAll(() => { delete env.GEMINI_API_KEY; });
+		const start = async (title: string) => { const { idea } = (await post('ideas', { title })).body; await post(`ideas/${idea.id}/run`).expect(200); await jobs.drain(); return idea.id as string; };
+		const screen = async (id: string) => { const [d, s] = [(await get(`ideas/${id}`)).body, (await get(`ideas/${id}/script`)).body]; return { d, s, ok: { versionId: s.version?.id, sourceIds: d.sources.map((x: any) => x.id), acknowledge: s.issues.map((i: any) => i.code) } }; };
+
+		it('researches and writes, then waits: nothing is approved and no voice is made', async () => {
+			const id = await start('إزاي أحفظ الزيت في البيت');
+			const { d, s } = await screen(id);
+			expect(d.idea).toMatchObject({ stage: 'script_review', auto: true });
+			expect(d.sources).toHaveLength(1); expect(d.sources[0]).toMatchObject({ status: 'pending', title: 'ويكيبيديا: زيت الزيتون' });
+			expect(s.approved).toBe(false); expect(s.version.demo).toBe(false);
+			expect(calls.some(c => c.body?.response_format?.type === 'audio')).toBe(false);
+			await post(`ideas/${id}/run`).expect(200); await jobs.drain();
+			expect(await stage(id)).toBe('script_review');
+			const log = (await get(`ideas/${id}/log`)).body;
+			expect(log.map((l: any) => l.agent)).toEqual(expect.arrayContaining(['research', 'script'])); expect(JSON.stringify(log)).not.toContain('gem-secret');
+		});
+
+		it('one approval of the sources and text runs voice, clips and render, then waits for the video', async () => {
+			const id = await start('ليه الزيت بيتغير لونه');
+			const a = await screen(id);
+			await post(`ideas/${id}/go`, { ...a.ok, sourceIds: [] }).expect(409);
+			await post(`ideas/${id}/go`, { ...a.ok, versionId: '00000000-0000-4000-8000-000000000000' }).expect(409);
+			expect((await screen(id)).d.sources[0].status).toBe('pending');
+			await post(`ideas/${id}/go`, a.ok).expect(200); await jobs.drain();
+			const { d } = await screen(id);
+			expect(d.idea.failure).toBeNull(); expect(d.idea.stage).toBe('video_review');
+			// The free voice is asked once for the whole text, not once per sentence.
+			const spoken = calls.filter(c => c.body?.response_format?.type === 'audio');
+			expect(spoken).toHaveLength(1); expect(spoken[0].body.generation_config.speech_config).toEqual([{ voice: 'Charon' }]);
+			expect(d.audio.segments.every((x: any) => x.file && x.durationMs > 0)).toBe(true);
+			expect(d.videoApproved).toBe(false); expect(await q('SELECT 1 FROM cs_posts WHERE idea_id = $1', [id])).toHaveLength(0);
+			const v = (await get(`ideas/${id}/video`)).body;
+			expect(v.scenes.every((x: any) => x.media)).toBe(true);
+			expect((await get(`ideas/${id}/log`)).body.map((l: any) => `${l.agent}:${l.way}`)).toEqual(expect.arrayContaining(['voice:sent', 'voice:got', 'video:sent', 'video:got']));
+			await post(`ideas/${id}/publish`, { posts: [{ platform: 'tiktok', scheduledAt: later() }], checklist }).expect(409);
+		});
+
+		it('with "my own voice" it stops for the file, and goes on once it is uploaded', async () => {
+			await put('settings/flow', { voice: 'mine' }).expect(200);
+			const id = await start('الفرق بين البكر والعادي');
+			await post(`ideas/${id}/go`, (await screen(id)).ok).expect(200); await jobs.drain();
+			expect(await stage(id)).toBe('script_approved');
+			await request(http).post(`/content-studio/ideas/${id}/voice/upload`).set('x-role', 'super_admin').attach('file', reading, 'eleven.mp3').expect(201); await jobs.drain();
+			expect(await stage(id)).toBe('video_review');
+			await put('settings/flow', { voice: 'ai' }).expect(200);
+		});
+
+		it('says why it stopped, and carries on from there', async () => {
+			gemini = b => { const r = answer(b); return r.type === 'text' && r.text.includes('"keep"') ? { type: 'text', text: '{"keep":[]}' } : r; };
+			const id = await start('حاجة مالهاش مرجع');
+			expect((await screen(id)).d.idea.failure.reason).toContain('مالقيناش مرجع');
+			gemini = answer;
+			await post(`ideas/${id}/run`).expect(200); await jobs.drain();
+			expect(await stage(id)).toBe('script_review');
+			await post('emergency', { on: true }).expect(200);
+			await post(`ideas/${id}/go`, (await screen(id)).ok).expect(423);
+			expect((await screen(id)).s.approved).toBe(false);
+			await post('emergency', { on: false }).expect(200);
+		});
 	});
 
 	describe('Buffer', () => {
