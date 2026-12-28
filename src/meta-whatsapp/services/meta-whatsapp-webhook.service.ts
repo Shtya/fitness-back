@@ -127,7 +127,7 @@ export class MetaWhatsAppWebhookService {
 			const message = await this.messageRepo.findOne({ where: { wamid } });
 			if (!message) continue;
 			const mapped = this.mapStatus(status.status);
-			if (mapped) message.status = mapped;
+			if (mapped && this.isStatusAdvance(message.status, mapped)) message.status = mapped;
 			if (status.errors?.[0]) {
 				message.errorCode = String(status.errors[0].code || '');
 				message.errorMessage = status.errors[0].title || status.errors[0].message || null;
@@ -419,6 +419,20 @@ export class MetaWhatsAppWebhookService {
 		};
 	}
 
+	/** Meta can deliver updates out of order: a late "delivered" must not undo "read". */
+	private isStatusAdvance(current: MetaWaMessageStatus, next: MetaWaMessageStatus) {
+		const order = [
+			MetaWaMessageStatus.PENDING,
+			MetaWaMessageStatus.QUEUED,
+			MetaWaMessageStatus.SENT,
+			MetaWaMessageStatus.DELIVERED,
+			MetaWaMessageStatus.READ,
+		];
+		if (next === MetaWaMessageStatus.FAILED) return true;
+		if (current === MetaWaMessageStatus.FAILED && next === MetaWaMessageStatus.SENT) return false;
+		return order.indexOf(next) > order.indexOf(current);
+	}
+
 	private mapStatus(status: string | undefined): MetaWaMessageStatus | null {
 		switch (String(status || '').toLowerCase()) {
 			case 'sent':
@@ -426,6 +440,7 @@ export class MetaWhatsAppWebhookService {
 			case 'delivered':
 				return MetaWaMessageStatus.DELIVERED;
 			case 'read':
+			case 'played':
 				return MetaWaMessageStatus.READ;
 			case 'failed':
 				return MetaWaMessageStatus.FAILED;
