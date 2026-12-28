@@ -142,7 +142,8 @@ export class MetaWhatsAppBulkService {
 				}),
 			),
 		];
-		await this.itemRepo.save(items);
+		// In parts: Postgres refuses one insert with this many values when the list is thousands long.
+		await this.itemRepo.save(items, { chunk: 500 });
 
 		await this.activity.log('bulk.started', userId, {
 			jobId: job.id,
@@ -209,9 +210,16 @@ export class MetaWhatsAppBulkService {
 			failed: 0,
 			skipped: 0,
 		};
-		for (const it of items) {
-			const s = String(it.status || '');
-			if (s in counts) counts[s as keyof typeof counts] += 1;
+		// Counted in the database: the list above stops at 2000, a send can be longer.
+		const byStatus = await this.itemRepo
+			.createQueryBuilder('i')
+			.select('i.status', 'status')
+			.addSelect('COUNT(*)', 'n')
+			.where('i.job_id = :jobId', { jobId })
+			.groupBy('i.status')
+			.getRawMany<{ status: string; n: string }>();
+		for (const row of byStatus) {
+			if (row.status in counts) counts[row.status as keyof typeof counts] = Number(row.n);
 		}
 
 		const sorted = [...items].sort((a, b) => {
