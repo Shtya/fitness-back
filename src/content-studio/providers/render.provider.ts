@@ -77,7 +77,7 @@ export class LocalRenderProvider implements RenderProvider, OnApplicationShutdow
 
 			// 1. Text layer: one transparent picture per spoken word, each held until the next word starts.
 			await this.page(1080, 1920, async page => {
-				const snap = async (name: string) => { await writeFile(file(name), Buffer.from(await page.screenshot({ type: 'png', omitBackground: true }))); };
+				const snap = async (name: string) => { await writeFile(file(name), Buffer.from(await page.screenshot({ type: 'png', omitBackground: true, optimizeForSpeed: true }))); };
 				for (const [i, scene] of scenes.entries()) {
 					await check();
 					const groups = chunks(scene.words);

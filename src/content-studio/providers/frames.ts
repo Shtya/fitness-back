@@ -53,32 +53,33 @@ export function frameHtml(scene: RenderScene, look: RenderLook, o: { index: numb
 	const v = look.variant % 3;
 	const group = chunks(scene.words)[o.chunk] || [];
 	const place = { quran_word: ['center', 'center', 'end'], sunnah_minute: ['end', 'center', 'start'], story: ['end', 'start', 'center'], olive_fact: ['start', 'end', 'center'] }[look.template]?.[v] || 'center';
-	const card = look.template === 'sunnah_minute' || (look.template === 'olive_fact' && v === 1);
+	const card = look.template === 'sunnah_minute' || (['olive_fact', 'quran_word'].includes(look.template) && v === 1);
 	const fg = card ? ink : cream;
 	const size = scene.show ? 58 : 82;
 	const wordsHtml = group.map((w, i) => `<span class="w" data-i="${i}">${esc(w.text)}</span>`).join(' ');
 	const showSize = scene.show.length > 60 ? 68 : scene.show.length > 28 ? 84 : 108;
-	const ayahSize = scene.ayah ? (scene.ayah.body.length > 420 ? 44 : scene.ayah.body.length > 240 ? 54 : scene.ayah.body.length > 120 ? 68 : 84) : 0;
+	const ayahSize = scene.ayah ? (scene.ayah.body.length > 420 ? 44 : scene.ayah.body.length > 240 ? 51 : scene.ayah.body.length > 120 ? 68 : 84) : 0;
 	const head = look.template === 'sunnah_minute' ? `<div class="bar"><i style="width:${Math.round(((o.index + 1) / o.total) * 100)}%"></i></div>` : look.template === 'story' ? `<div class="deco branch">${branch(gold)}</div>` : look.template === 'quran_word' ? `<div class="deco star">${star(gold)}</div>` : `<div class="deco drop"><svg viewBox="0 0 60 80"><path d="M30 4C44 28 54 40 54 54a24 24 0 0 1-48 0C6 40 16 28 30 4Z" fill="${v === 2 ? cream : gold}"/></svg></div>`;
 	return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>${fontCss()}
 *{box-sizing:border-box;margin:0}html,body{width:1080px;height:1920px;overflow:hidden;background:transparent}
 body{font-family:"${look.font}","CsLatin",sans-serif;color:${fg};position:relative;${o.background ? `background:${o.background};background-size:cover;background-position:center` : ''}}
-.scrim{position:absolute;inset:0;background:${card ? `linear-gradient(180deg,${ink}66,transparent 25%,transparent 60%,${ink}88)` : `linear-gradient(180deg,${ink}b8,${ink}70 30%,${ink}8c 70%,${ink}d0)`}}
+.scrim{position:absolute;inset:0;background:${card ? `linear-gradient(180deg,${ink}66,transparent 25%,transparent 60%,${ink}88)` : `linear-gradient(180deg,${ink}c4,${ink}9e 30%,${ink}a8 70%,${ink}d6)`}}
 .brand{position:absolute;top:170px;inset-inline:150px;text-align:center;font-size:34px;font-weight:700;color:${cream};text-shadow:0 2px 10px ${ink}}
 .brand img{height:64px;vertical-align:middle;margin-inline-end:16px}
 .box{position:absolute;top:250px;bottom:490px;left:150px;right:150px;display:flex;flex-direction:column;align-items:center;justify-content:${place};text-align:center;gap:38px}
 .inner{display:flex;flex-direction:column;align-items:center;gap:36px;width:100%;${card ? `background:${cream}f2;border-radius:${v === 1 ? '56px' : '20px'};padding:56px 48px;box-shadow:0 20px 60px ${ink}66` : ''}}
 .deco svg{display:block}.star svg{width:150px}.branch svg{width:330px}.drop svg{width:86px}
 .bar{width:100%;height:12px;border-radius:9px;background:${ink}22;overflow:hidden}.bar i{display:block;height:100%;background:${card ? olive : gold}}
-.show{font-weight:700;font-size:${showSize}px;line-height:1.45;color:${card ? olive : gold};text-wrap:balance}
-.say{font-size:${size}px;font-weight:700;line-height:1.75;text-wrap:balance;${card ? '' : `text-shadow:0 3px 14px ${ink},0 0 3px ${ink}`}}
+.show{font-weight:700;font-size:${showSize}px;line-height:1.45;color:${card ? olive : gold};text-wrap:balance;${card ? '' : `text-shadow:0 3px 18px ${ink}`}}
+.say{font-size:${size}px;font-weight:700;line-height:1.75;min-height:3.5em;text-wrap:balance;${card ? '' : `text-shadow:0 3px 14px ${ink},0 0 3px ${ink}`}}
 .w.on{color:${card ? '#8d6f24' : gold}}
 .ayah{font-family:"CsQuran","amiri",serif;font-size:${ayahSize}px;line-height:2.25;color:${card ? ink : cream};padding:36px 30px;border-block:3px solid ${gold};width:100%}
 .ref{font-size:36px;font-weight:700;color:${card ? olive : gold}}
 .src{font-size:29px;font-weight:500;line-height:1.6;color:${card ? `${ink}c0` : `${cream}e0`};${card ? '' : `text-shadow:0 2px 8px ${ink}`}}
-.demo{position:absolute;top:900px;left:-60px;width:1200px;text-align:center;transform:rotate(-24deg);font-size:130px;font-weight:700;color:#fff;opacity:.2;letter-spacing:0}
+/* Clear, and never on top of a verse. */
+.demo{position:absolute;top:248px;left:50%;transform:translateX(-50%);font-size:40px;font-weight:700;line-height:1;color:${ink};background:${gold};padding:14px 40px 20px;border-radius:99px}.box.d{top:350px}
 </style></head><body><div class="scrim"></div><div class="brand">${look.logo ? `<img src="${look.logo}">` : ''}${esc(look.brand)}</div>
-<div class="box"><div class="inner">${head}${scene.show ? `<div class="show">${esc(scene.show)}</div>` : ''}${scene.ayah ? `<div class="ayah">${esc(scene.ayah.body)}</div><div class="ref">${esc(scene.ayah.label)}</div>` : ''}${group.length ? `<div class="say">${wordsHtml}</div>` : ''}${scene.label && !scene.ayah ? `<div class="src">المصدر: ${esc(scene.label)}</div>` : ''}</div></div>
+<div class="box${look.watermark ? ' d' : ''}"><div class="inner">${head}${scene.show ? `<div class="show">${esc(scene.show)}</div>` : ''}${scene.ayah ? `<div class="ayah">${esc(scene.ayah.body)}</div><div class="ref">${esc(scene.ayah.label)}</div>` : ''}${group.length ? `<div class="say">${wordsHtml}</div>` : ''}${scene.label && !scene.ayah ? `<div class="src">المصدر: ${esc(scene.label)}</div>` : ''}</div></div>
 ${look.watermark ? `<div class="demo">${esc(look.watermark)}</div>` : ''}</body></html>`;
 }
 
@@ -92,7 +93,7 @@ export function slideHtml(slide: { title?: string; body?: string; ayah?: { body:
 .top{display:flex;justify-content:space-between;align-items:center;font-size:32px;font-weight:700;color:${dark ? gold : olive}}.top svg{width:170px;display:block}
 .mid{flex:1;display:flex;flex-direction:column;justify-content:center;gap:40px}h1{font-size:${(slide.title || '').length > 40 ? 74 : 96}px;line-height:1.4;text-wrap:balance;color:${dark ? gold : olive}}p{font-size:${n > 200 ? 46 : 56}px;line-height:1.8;font-weight:500}
 .ayah{font-family:"CsQuran",serif;font-size:${(slide.ayah?.body || '').length > 200 ? 52 : 72}px;line-height:2.2;text-align:center;border-block:3px solid ${gold};padding:40px 10px}.ref{text-align:center;font-weight:700;font-size:36px;color:${dark ? gold : olive}}
-.foot{font-size:28px;opacity:.85;line-height:1.6;display:flex;justify-content:space-between;gap:30px}.demo{position:absolute;top:600px;left:0;right:0;text-align:center;transform:rotate(-20deg);font-size:130px;font-weight:700;opacity:.13}</style></head><body>
+.foot{font-size:28px;opacity:.85;line-height:1.6;display:flex;justify-content:space-between;gap:30px}.demo{position:absolute;top:84px;left:50%;transform:translateX(-50%);font-size:36px;font-weight:700;line-height:1;color:${ink};background:${gold};padding:12px 34px 18px;border-radius:99px}</style></head><body>
 <div class="top"><span>${esc(look.brand)}</span>${branch(gold)}</div><div class="mid">${slide.title ? `<h1>${esc(slide.title)}</h1>` : ''}${slide.ayah ? `<div class="ayah">${esc(slide.ayah.body)}</div><div class="ref">${esc(slide.ayah.label)}</div>` : ''}${slide.body ? `<p>${esc(slide.body)}</p>` : ''}</div>
 <div class="foot"><span>${esc(slide.foot || '')}</span>${slide.total > 1 ? `<span>${(slide.index + 1).toLocaleString('ar-EG')} من ${slide.total.toLocaleString('ar-EG')}</span>` : ''}</div>${look.watermark ? `<div class="demo">${esc(look.watermark)}</div>` : ''}</body></html>`;
 }

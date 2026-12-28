@@ -157,7 +157,9 @@ export class ScriptsService {
 /** The practice script: follows every rule, uses only the linked sources, and says that it is a practice text. */
 function demoScript(title: string, sources: Row[], action: string, now: Content | null): z.infer<typeof Generated> {
 	const ref = (kind: string) => { const i = sources.findIndex(s => s.kind === kind); return i < 0 ? '' : `S${i + 1}`; };
-	const clean = title.replace(/["«»“”؟?]/g, '').split(/\s+/).slice(0, 5).join(' ');
+	// A quoted part of a title may be a verse, so it is not repeated in the text.
+	const words = title.replace(/["«“][^"»”]*["»”]/g, ' ').replace(/["«»“”؟?]/g, '').trim().split(/\s+/).filter(Boolean);
+	const clean = words.length > 2 ? words.slice(0, 5).join(' ') : 'معنى يستاهل وقفة';
 	const turn = { write: 0, rewrite: 1, simpler: 0, egyptian: 1, shorter: 0, new_hook: 2 }[action] ?? 0;
 	const hooks = [['موضوع بنعدي عليه كل يوم، ومش بنقف عنده دقيقة.', 'سؤال صغير، بس إجابته ممكن تغير يومك.', 'تعالى نقف دقيقة واحدة مع معنى جميل.'], ['قبل ما تكمل يومك، اسمع الحكاية الصغيرة دي.', 'في معنى مستخبي هنا، وناس كتير بتعديه.', 'خليك معايا نص دقيقة بس.'], ['لو معاك دقيقة، المعنى ده يستاهلها.', 'إيه أول حاجة بتيجي في بالك لما تسمع ده؟', 'الحكاية دي بسيطة، بس بتفضل في القلب.']][turn];
 	const scenes: any[] = [{ role: 'hook', say: hooks[0], show: clean, sourceId: '', query: 'morning light olive tree' }];
