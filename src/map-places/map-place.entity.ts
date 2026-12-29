@@ -1,6 +1,9 @@
 import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
 
-export const PLACE_ICONS = ['pin', 'home', 'work', 'gym', 'client', 'shop', 'food', 'station'] as const;
+export const PLACE_ICONS = [
+	'pin', 'home', 'work', 'company', 'client', 'gym', 'stand', 'station', 'hospital', 'pharmacy',
+	'land', 'mosque', 'school', 'bank', 'shop', 'food', 'cafe', 'fuel', 'parking',
+] as const;
 export const PLACE_COLORS = ['blue', 'green', 'orange', 'red', 'purple', 'gray'] as const;
 export const RIDE_MODES = ['walk', 'metro', 'microbus', 'bus', 'taxi', 'car', 'motorbike', 'train'] as const;
 
