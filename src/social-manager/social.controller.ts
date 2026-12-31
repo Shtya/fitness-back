@@ -5,7 +5,7 @@ import { UserRole } from '../../entities/global.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guard/jwt-auth.guard';
 import { RolesGuard } from '../auth/guard/roles.guard';
-import { ConnectDto, DoneDto, ProfileDto, SavePostDto, SwitchDto, TextDto, WritePostDto } from './social.dto';
+import { ConnectDto, DoneDto, NotOutDto, ProfileDto, SavePostDto, SwitchDto, TextDto, WritePostDto } from './social.dto';
 import { SocialService } from './social.service';
 import { SocialWorker } from './social.worker';
 
@@ -93,6 +93,17 @@ export class SocialController {
 	@Delete('posts/:id')
 	remove(@Req() req: any, @Param('id', ParseUUIDPipe) id: string) {
 		return this.social.remove(req.user.id, id);
+	}
+
+	@Post('posts/:id/take')
+	@HttpCode(200)
+	take(@Req() req: any, @Param('id', ParseUUIDPipe) id: string) {
+		return this.social.take(req.user.id, id);
+	}
+
+	@Put('posts/:id/not-out')
+	notOut(@Req() req: any, @Param('id', ParseUUIDPipe) id: string, @Body() dto: NotOutDto) {
+		return this.social.notOut(req.user.id, id, dto.problem, dto.detail || null);
 	}
 
 	@Put('posts/:id/done')

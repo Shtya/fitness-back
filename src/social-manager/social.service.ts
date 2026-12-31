@@ -191,12 +191,33 @@ export class SocialService {
 		return { ok: true };
 	}
 
+	/** A browser of the owner takes the post to put it on the profile. One gets it; the others are refused. */
+	async take(userId: string, id: string) {
+		const post = await this.post(userId, id);
+		const channel = await this.channel(userId, post.channelId);
+		if (!channel.active || !this.isManual(channel)) throw problem('other');
+		const taken = await this.posts
+			.createQueryBuilder()
+			.update()
+			.set({ status: 'publishing', claimedAt: new Date(), problem: null, problemDetail: null })
+			.where("id = :id AND user_id = :userId AND (status = 'ready' OR (status = 'scheduled' AND scheduled_at <= :soon))", { id, userId, soon: new Date(Date.now() + 60_000) })
+			.execute();
+		if (!taken.affected) throw new ConflictException({ code: 'moving', message: 'This post is not waiting to go out' });
+		return this.post(userId, id);
+	}
+
+	async notOut(userId: string, id: string, why: SocialPost['problem'], detail: string | null) {
+		await this.post(userId, id);
+		await this.posts.update({ id, userId, status: 'publishing' }, { status: why === 'unsure' ? 'unknown' : 'ready', problem: why, problemDetail: detail });
+		return this.post(userId, id);
+	}
+
 	/** The owner says it is on the profile now. */
 	async done(userId: string, id: string, link: string | null) {
 		const post = await this.post(userId, id);
 		if (!this.isManual(await this.channel(userId, post.channelId))) throw problem('other');
 		if (post.status === 'published') await this.posts.update({ id }, { permalink: link });
-		else await this.posts.update({ id, userId, status: In(['ready', 'scheduled']) }, { status: 'published', publishedAt: new Date(), permalink: link, problem: null });
+		else await this.posts.update({ id, userId, status: In(['ready', 'scheduled', 'publishing', 'unknown']) }, { status: 'published', publishedAt: new Date(), permalink: link, problem: null });
 		return this.post(userId, id);
 	}
 

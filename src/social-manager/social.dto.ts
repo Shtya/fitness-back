@@ -81,6 +81,18 @@ export class DoneDto {
 	link?: string | null;
 }
 
+/** Why the owner's own browser did not post it. `unsure`: it pressed Post and Facebook did not confirm. */
+export class NotOutDto {
+	@IsIn(['login', 'account', 'draft_open', 'changed', 'media', 'busy', 'unsure'])
+	problem: 'login' | 'account' | 'draft_open' | 'changed' | 'media' | 'busy' | 'unsure';
+
+	@Transform(trim)
+	@IsOptional()
+	@IsString()
+	@MaxLength(200)
+	detail?: string;
+}
+
 export class ConnectDto {
 	@Transform(trim)
 	@IsString()

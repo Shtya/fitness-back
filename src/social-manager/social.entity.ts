@@ -7,7 +7,7 @@ import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, Update
 export type PlatformId = 'facebook' | 'facebook_profile' | 'instagram';
 export type PostStatus = 'draft' | 'scheduled' | 'ready' | 'publishing' | 'published' | 'failed' | 'unknown';
 /** Why a post did not go out. The page has the words for each one. */
-export type PostProblem = 'unlinked' | 'token' | 'permission' | 'blocked' | 'rejected' | 'media' | 'late' | 'busy' | 'unsure';
+export type PostProblem = 'unlinked' | 'token' | 'permission' | 'blocked' | 'rejected' | 'media' | 'late' | 'busy' | 'unsure' | 'login' | 'account' | 'draft_open' | 'changed';
 
 export interface PostMedia {
 	kind: 'image' | 'video';
