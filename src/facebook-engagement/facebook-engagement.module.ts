@@ -52,5 +52,6 @@ import { FbHomeService } from './services/fb-home.service';
 		FbEngagementWorkerService,
 		FacebookEngagementScheduler,
 	],
+	exports: [FbEngagementConnectionsService],
 })
 export class FacebookEngagementModule {}

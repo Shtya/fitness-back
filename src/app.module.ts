@@ -61,6 +61,7 @@ import { MarketingModule } from './marketing/marketing.module';
 import { ContentStudioModule } from './content-studio/content-studio.module';
 import { SmartDocumentModule } from './smart-document/smart-document.module';
 import { MapPlacesModule } from './map-places/map-places.module';
+import { SocialModule } from './social-manager/social.module';
 
 @Module({
 	imports: [
@@ -136,6 +137,7 @@ import { MapPlacesModule } from './map-places/map-places.module';
 		ContentStudioModule,
 		SmartDocumentModule,
 		MapPlacesModule,
+		SocialModule,
 	],
 	controllers: [AppController],
 	providers: [AppService, QueryFailedErrorFilter],

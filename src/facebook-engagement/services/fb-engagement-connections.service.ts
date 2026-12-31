@@ -76,7 +76,7 @@ export class FbEngagementConnectionsService {
 		};
 	}
 
-	authUrl(userId: string, locale = 'en', returnOrigin?: string, popup = false) {
+	authUrl(userId: string, locale = 'en', returnOrigin?: string, popup = false, own: { scopes?: string[]; returnPath?: string } = {}) {
 		const { appId, configured } = this.appCredentials();
 		if (!configured) {
 			throw new BadRequestException(
@@ -90,6 +90,7 @@ export class FbEngagementConnectionsService {
 				locale: locale === 'ar' ? 'ar' : 'en',
 				returnOrigin: resolveFrontendOrigin(returnOrigin, this.config.get<string>('FRONTEND_URL')),
 				popup,
+				returnPath: own.returnPath,
 			},
 			{ expiresIn: '15m' },
 		);
@@ -98,7 +99,7 @@ export class FbEngagementConnectionsService {
 			redirect_uri: this.redirectUri(),
 			state,
 			response_type: 'code',
-			scope: FB_ENGAGEMENT_SCOPES.join(','),
+			scope: (own.scopes ?? FB_ENGAGEMENT_SCOPES).join(','),
 		});
 		return { url: `${this.graph.dialogUrl('/dialog/oauth')}?${params.toString()}` };
 	}
@@ -109,7 +110,7 @@ export class FbEngagementConnectionsService {
 	 * the visitor's Pages to the attacker's account.
 	 */
 	callbackRedirect(code: string | undefined, state: string | undefined, error?: string) {
-		let payload: { purpose?: string; userId?: string; locale?: string; returnOrigin?: string; popup?: boolean } = {};
+		let payload: { purpose?: string; userId?: string; locale?: string; returnOrigin?: string; popup?: boolean; returnPath?: string } = {};
 		try {
 			payload = state ? this.jwt.verify(state) : {};
 		} catch {
@@ -119,7 +120,7 @@ export class FbEngagementConnectionsService {
 		const locale = payload.locale === 'ar' ? 'ar' : 'en';
 		const query = new URLSearchParams();
 		if (payload.popup) query.set('popup', '1');
-		const base = `${origin}/${locale}/dashboard/facebook-engagement/accounts`;
+		const base = `${origin}/${locale}${payload.returnPath || '/dashboard/facebook-engagement/accounts'}`;
 
 		if (payload.purpose !== OAUTH_STATE_PURPOSE || !payload.userId) {
 			query.set('facebook', 'error');
