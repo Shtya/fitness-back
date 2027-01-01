@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { FacebookPlatform, facebookProblem } from './platforms/facebook.platform';
-import { isLostPost, markAnswered, retryAt } from './social.rules';
+import { isLostPost, markAnswered, postsIn, retryAt } from './social.rules';
 
 const at = (minute: number) => new Date(Date.UTC(2027, 0, 1, 7, minute));
 const comment = (externalId: string, parentExternalId: string | null, mine: boolean, minute: number) => ({ externalId, parentExternalId, mine, writtenAt: at(minute), answered: false });
@@ -19,6 +19,13 @@ describe('social rules', () => {
 		expect(isLostPost(post, { text: 'Hello there', publishedAt: at(1) })).toBe(true);
 		expect(isLostPost(post, { text: 'Hello there', publishedAt: at(40) })).toBe(false);
 		expect(isLostPost(post, { text: 'Another', publishedAt: at(1) })).toBe(false);
+	});
+
+	it('finds the posts in what the model wrote', () => {
+		expect(postsIn('Here:\n```json\n["أول \\"بوست\\"\\nسطر", "تاني", "تاني", ""]\n```', 5)).toEqual(['أول "بوست"\nسطر', 'تاني']);
+		expect(postsIn('[{"text":"a"},{"text":"b"},{"text":"c"}]', 2)).toEqual(['a', 'b']);
+		expect(postsIn('["whole", "also \\n whole", "cut sh', 5)).toEqual(['whole', 'also \n whole']);
+		expect(postsIn('Sorry, I cannot.', 5)).toEqual([]);
 	});
 
 	it('waits longer after each try', () => {

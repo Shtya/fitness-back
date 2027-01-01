@@ -5,7 +5,7 @@ import { UserRole } from '../../entities/global.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guard/jwt-auth.guard';
 import { RolesGuard } from '../auth/guard/roles.guard';
-import { ConnectDto, DoneDto, NewLoginDto, NotOutDto, ProfileDto, SaveLoginDto, SavePostDto, SwitchDto, TextDto, WritePostDto } from './social.dto';
+import { ConnectDto, DoneDto, NewLoginDto, NotOutDto, ProfileDto, SaveLoginDto, SavePostDto, SwitchDto, TextDto, WritePostDto, WritePostsDto } from './social.dto';
 import { SocialLogins } from './social.logins';
 import { SocialService } from './social.service';
 import { SocialWorker } from './social.worker';
@@ -188,6 +188,11 @@ export class SocialController {
 	@Post('write/post')
 	writePost(@Req() req: any, @Body() dto: WritePostDto, @Query('lang') lang = 'ar') {
 		return this.social.writePost(req.user, dto.idea, lang);
+	}
+
+	@Post('write/posts')
+	writePosts(@Req() req: any, @Body() dto: WritePostsDto, @Query('lang') lang = 'ar') {
+		return this.social.writePosts(req.user, dto.idea, dto.count, lang);
 	}
 
 	@Post('write/reply/:id')

@@ -26,3 +26,18 @@ export function isLostPost(post: Pick<SocialPost, 'text' | 'claimedAt'>, remote:
 	const gap = +remote.publishedAt - +post.claimedAt;
 	return gap > -2 * 60_000 && gap < STUCK_MS && plain(post.text) === plain(remote.text);
 }
+
+/** The posts inside a model's answer: a JSON list, with or without words around it. One that was cut short gives the posts that are whole. */
+export function postsIn(answer: string, most: number): string[] {
+	const from = answer.indexOf('[');
+	if (from < 0) return [];
+	let list: unknown[];
+	try {
+		const whole = JSON.parse(answer.slice(from, answer.lastIndexOf(']') + 1));
+		list = Array.isArray(whole) ? whole : [];
+	} catch {
+		list = [...answer.slice(from).matchAll(/"((?:[^"\\]|\\.)*)"(?!\s*:)/gs)].map(m => { try { return JSON.parse(`"${m[1].replace(/\n/g, '\\n')}"`); } catch { return ''; } });
+	}
+	const words = list.map(p => (typeof p === 'string' ? p : typeof (p as any)?.text === 'string' ? (p as any).text : '').trim());
+	return [...new Set(words.filter(Boolean))].slice(0, most);
+}
