@@ -1,11 +1,12 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, HttpCode, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { UserRole } from '../../entities/global.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guard/jwt-auth.guard';
 import { RolesGuard } from '../auth/guard/roles.guard';
-import { ConnectDto, DoneDto, NotOutDto, ProfileDto, SavePostDto, SwitchDto, TextDto, WritePostDto } from './social.dto';
+import { ConnectDto, DoneDto, NewLoginDto, NotOutDto, ProfileDto, SaveLoginDto, SavePostDto, SwitchDto, TextDto, WritePostDto } from './social.dto';
+import { SocialLogins } from './social.logins';
 import { SocialService } from './social.service';
 import { SocialWorker } from './social.worker';
 
@@ -16,7 +17,7 @@ const date = (value?: string) => (value && !Number.isNaN(Date.parse(value)) ? va
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
 export class SocialController {
-	constructor(private readonly social: SocialService, private readonly worker: SocialWorker) {}
+	constructor(private readonly social: SocialService, private readonly worker: SocialWorker, private readonly logins: SocialLogins) {}
 
 	@Get()
 	overview(@Req() req: any) {
@@ -51,6 +52,34 @@ export class SocialController {
 	@Delete('profile')
 	removeProfile(@Req() req: any) {
 		return this.social.removeProfile(req.user.id);
+	}
+
+	@Get('logins')
+	listLogins(@Req() req: any) {
+		return this.logins.list(req.user.id);
+	}
+
+	@Post('logins')
+	addLogin(@Req() req: any, @Body() dto: NewLoginDto) {
+		return this.logins.add(req.user.id, dto);
+	}
+
+	@Patch('logins/:id')
+	changeLogin(@Req() req: any, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SaveLoginDto) {
+		return this.logins.change(req.user.id, id, dto);
+	}
+
+	/** A POST, so that no browser or proxy keeps the answer. */
+	@Post('logins/:id/password')
+	@HttpCode(200)
+	@Header('Cache-Control', 'no-store')
+	loginPassword(@Req() req: any, @Param('id', ParseUUIDPipe) id: string) {
+		return this.logins.password(req.user.id, id);
+	}
+
+	@Delete('logins/:id')
+	removeLogin(@Req() req: any, @Param('id', ParseUUIDPipe) id: string) {
+		return this.logins.remove(req.user.id, id);
 	}
 
 	@Post('refresh')

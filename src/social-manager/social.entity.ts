@@ -212,4 +212,24 @@ export class SocialComment {
 	writtenAt: Date;
 }
 
-export const SOCIAL_ENTITIES = [SocialChannel, SocialPost, SocialComment];
+/** Sign-in details a user keeps here to remember them. The email and the password are only ever stored locked. */
+@Entity('social_logins')
+export class SocialLogin {
+	@PrimaryGeneratedColumn('uuid')
+	id: string;
+
+	@Index()
+	@Column({ name: 'user_id', type: 'uuid' })
+	userId: string;
+
+	@Column({ type: 'varchar', length: 120, default: '' })
+	name: string;
+
+	@Column({ type: 'text' })
+	sealed: string;
+
+	@CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
+	createdAt: Date;
+}
+
+export const SOCIAL_ENTITIES = [SocialChannel, SocialPost, SocialComment, SocialLogin];

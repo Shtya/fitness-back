@@ -101,6 +101,37 @@ export class ConnectDto {
 	token: string;
 }
 
+class LoginDto {
+	@Transform(trim)
+	@IsOptional()
+	@IsString()
+	@MaxLength(120)
+	name?: string;
+
+	/** An email or a phone number. */
+	@Transform(trim)
+	@IsString()
+	@IsNotEmpty()
+	@MaxLength(200)
+	login: string;
+}
+
+// Apart from each other: @IsOptional is inherited, and a new one must come with its password.
+/** The password is kept exactly as typed, spaces too. */
+export class SaveLoginDto extends LoginDto {
+	@IsOptional()
+	@IsString()
+	@MaxLength(500)
+	password?: string;
+}
+
+export class NewLoginDto extends LoginDto {
+	@IsString()
+	@IsNotEmpty()
+	@MaxLength(500)
+	password: string;
+}
+
 export class WritePostDto {
 	@Transform(trim)
 	@IsString()
