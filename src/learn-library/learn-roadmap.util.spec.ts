@@ -61,7 +61,7 @@ describe('learn roadmap JSON', () => {
 			for (const key of roadmapTopicKeys(before)) expect(roadmapTopicKeys(merged)).toContain(key);
 			const level1 = merged.levels[0].courses.map(c => c.id);
 			expect(level1).toEqual(['course_01', 'course_02', 'course_03', 'course_04', 'course_05', 'course_05b']);
-			expect(merged.levels[1].courses.map(c => c.id)).toEqual(['course_06', 'course_07', 'course_07b']);
+			expect(merged.levels[1].courses.map(c => c.id)).toEqual(['course_06', 'course_07', 'course_07b', 'course_07c']);
 			expect(merged.levels[2].courses.map(c => c.id)).toEqual(['course_08', 'course_09', 'course_09b', 'course_10', 'course_10b', 'course_11', 'course_11b']);
 			expect(merged.levels[4].courses.map(c => c.id)).toContain('course_16b');
 			const git = merged.levels[0].courses[5];

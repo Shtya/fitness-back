@@ -12,6 +12,9 @@ import { EnglishAiDto } from './learn-library.dto';
 /** AI feature id for the English days (questions, word meanings). */
 export const LEARN_ENGLISH_AI_FEATURE = 'learn.english';
 
+/** The first row of a raw UPDATE … RETURNING (the driver answers [rows, count]). */
+const firstRow = (result: any) => (Array.isArray(result?.[0]) ? result[0] : result)?.[0];
+
 const ms = (date: Date | null | undefined) => (date ? new Date(date).getTime() : null);
 
 /** Plain text of a lecture field (the editor stores HTML or Markdown). */
@@ -425,13 +428,14 @@ export class LearnLibraryService implements OnModuleInit {
 
 	/* ─── roadmaps ─── */
 
-	private roadmapStats(data: NormalizedRoadmap, progress: Record<string, string>) {
+	private roadmapStats(data: NormalizedRoadmap, progress: Record<string, string>, skipped: Record<string, string>) {
 		const keys = roadmapTopicKeys(data);
 		return {
 			levels: data.levels?.length || 0,
 			courses: (data.levels || []).reduce((n, l) => n + (l.courses?.length || 0), 0),
 			topics: keys.length,
 			done: keys.filter(k => progress?.[k]).length,
+			skipped: keys.filter(k => skipped?.[k] && !progress?.[k]).length,
 		};
 	}
 
@@ -444,7 +448,7 @@ export class LearnLibraryService implements OnModuleInit {
 			language: data.language || '',
 			targetRole: data.target_role || [],
 			updatedAt: ms(row.updated_at) ?? Date.now(),
-			...this.roadmapStats(data, row.progress || {}),
+			...this.roadmapStats(data, row.progress || {}, row.skipped || {}),
 		};
 	}
 
@@ -462,7 +466,8 @@ export class LearnLibraryService implements OnModuleInit {
 
 	async getRoadmap(userId: string, id: string) {
 		const row = await this.ownRoadmap(userId, id);
-		return { ...this.roadmapSummary(row), data: row.data, progress: row.progress || {} };
+		// `skipped` is a count in the summary and the map of keys here
+		return { ...this.roadmapSummary(row), data: row.data, progress: row.progress || {}, skipped: row.skipped || {}, notes: row.notes || {} };
 	}
 
 	async createRoadmap(userId: string, json: string) {
@@ -474,18 +479,18 @@ export class LearnLibraryService implements OnModuleInit {
 			.where('r.userId = :userId', { userId })
 			.getRawOne<{ max: string }>();
 		const row = await this.roadmaps.save(
-			this.roadmaps.create({ userId, title: data.title.slice(0, LEARN_MAX_TITLE), data, progress: {}, orderIndex: Number(max?.max ?? -1) + 1 }),
+			this.roadmaps.create({ userId, title: data.title.slice(0, LEARN_MAX_TITLE), data, progress: {}, skipped: {}, notes: {}, orderIndex: Number(max?.max ?? -1) + 1 }),
 		);
 		return this.getRoadmap(userId, row.id);
 	}
 
-	/** Replaces the roadmap's content; progress is kept for every topic that still exists. */
+	/** Replaces the roadmap's content; progress, skips and notes are kept for every topic that still exists. */
 	async updateRoadmap(userId: string, id: string, json: string) {
 		const row = await this.ownRoadmap(userId, id);
 		const data = parseRoadmapJson(json);
 		const keep = new Set(roadmapTopicKeys(data));
-		const progress = Object.fromEntries(Object.entries(row.progress || {}).filter(([key]) => keep.has(key)));
-		await this.roadmaps.update({ id, userId }, { title: data.title.slice(0, LEARN_MAX_TITLE), data: data as Record<string, any>, progress });
+		const kept = <T>(map: Record<string, T> | null | undefined) => Object.fromEntries(Object.entries(map || {}).filter(([key]) => keep.has(key))) as Record<string, T>;
+		await this.roadmaps.update({ id, userId }, { title: data.title.slice(0, LEARN_MAX_TITLE), data: data as Record<string, any>, progress: kept(row.progress), skipped: kept(row.skipped), notes: kept(row.notes) });
 		return this.getRoadmap(userId, id);
 	}
 
@@ -503,25 +508,67 @@ export class LearnLibraryService implements OnModuleInit {
 		return { id };
 	}
 
-	/**
-	 * Marks topics done / not done in one statement on the stored map, so two quick clicks (or two
-	 * tabs) never overwrite each other's progress. Unknown keys are ignored.
-	 */
-	async setRoadmapTopics(userId: string, id: string, keys: string[], done: boolean) {
+	/** The wanted keys that are real topics of this roadmap. */
+	private async ownTopicKeys(userId: string, id: string, keys: string[]) {
 		const row = await this.ownRoadmap(userId, id);
 		const valid = new Set(roadmapTopicKeys(row.data as NormalizedRoadmap));
-		const wanted = [...new Set(keys)].filter(key => valid.has(key));
-		if (!wanted.length) return { progress: row.progress || {} };
-		const stamp = new Date().toISOString();
-		const sql = done
-			? `UPDATE learn_roadmaps SET progress = progress || COALESCE((SELECT jsonb_object_agg(k, $3::text) FROM unnest($4::text[]) AS k WHERE NOT (progress ? k)), '{}'::jsonb), updated_at = now()
-				 WHERE id = $1 AND "userId" = $2 AND deleted_at IS NULL RETURNING progress`
-			: `UPDATE learn_roadmaps SET progress = progress - $4::text[], updated_at = now()
-				 WHERE id = $1 AND "userId" = $2 AND deleted_at IS NULL RETURNING progress`;
-		const params = done ? [id, userId, stamp, wanted] : [id, userId, wanted];
-		const result = await this.dataSource.query(done ? sql : sql.replace('$4', '$3'), params);
-		const rows = Array.isArray(result?.[0]) ? result[0] : result;
-		return { progress: rows?.[0]?.progress ?? {} };
+		return { row, wanted: [...new Set(keys)].filter(key => valid.has(key)) };
+	}
+
+	/**
+	 * Marks topics done / not done in one statement on the stored map, so two quick clicks (or two
+	 * tabs) never overwrite each other's progress. Unknown keys are ignored. A topic that is done is
+	 * no longer skipped.
+	 */
+	async setRoadmapTopics(userId: string, id: string, keys: string[], done: boolean) {
+		const { row, wanted } = await this.ownTopicKeys(userId, id, keys);
+		if (!wanted.length) return { progress: row.progress || {}, skipped: row.skipped || {} };
+		const result = done
+			? await this.dataSource.query(
+					`UPDATE learn_roadmaps SET progress = progress || COALESCE((SELECT jsonb_object_agg(k, $3::text) FROM unnest($4::text[]) AS k WHERE NOT (progress ? k)), '{}'::jsonb), skipped = skipped - $4::text[], updated_at = now()
+				 WHERE id = $1 AND "userId" = $2 AND deleted_at IS NULL RETURNING progress, skipped`,
+					[id, userId, new Date().toISOString(), wanted],
+				)
+			: await this.dataSource.query(
+					`UPDATE learn_roadmaps SET progress = progress - $3::text[], updated_at = now()
+				 WHERE id = $1 AND "userId" = $2 AND deleted_at IS NULL RETURNING progress, skipped`,
+					[id, userId, wanted],
+				);
+		const saved = firstRow(result);
+		return { progress: saved?.progress ?? {}, skipped: saved?.skipped ?? {} };
+	}
+
+	/** Leaves topics out of the roadmap, or takes them back. Topics already done are never skipped. */
+	async setRoadmapSkipped(userId: string, id: string, keys: string[], skipped: boolean) {
+		const { row, wanted } = await this.ownTopicKeys(userId, id, keys);
+		if (!wanted.length) return { skipped: row.skipped || {} };
+		const result = skipped
+			? await this.dataSource.query(
+					`UPDATE learn_roadmaps SET skipped = skipped || COALESCE((SELECT jsonb_object_agg(k, $3::text) FROM unnest($4::text[]) AS k WHERE NOT (skipped ? k) AND NOT (progress ? k)), '{}'::jsonb), updated_at = now()
+				 WHERE id = $1 AND "userId" = $2 AND deleted_at IS NULL RETURNING skipped`,
+					[id, userId, new Date().toISOString(), wanted],
+				)
+			: await this.dataSource.query(
+					`UPDATE learn_roadmaps SET skipped = skipped - $3::text[], updated_at = now()
+				 WHERE id = $1 AND "userId" = $2 AND deleted_at IS NULL RETURNING skipped`,
+					[id, userId, wanted],
+				);
+		return { skipped: firstRow(result)?.skipped ?? {} };
+	}
+
+	/** Saves the learner's note on one topic; empty text removes it. Other notes are untouched. */
+	async setRoadmapNote(userId: string, id: string, key: string, text: string) {
+		const { wanted } = await this.ownTopicKeys(userId, id, [key]);
+		if (!wanted.length) throw new BadRequestException('This topic is not in the roadmap');
+		const clean = String(text || '').trim();
+		const note = clean ? { text: clean, at: new Date().toISOString() } : null;
+		await this.dataSource.query(
+			note
+				? `UPDATE learn_roadmaps SET notes = notes || jsonb_build_object($3::text, $4::jsonb), updated_at = now() WHERE id = $1 AND "userId" = $2 AND deleted_at IS NULL`
+				: `UPDATE learn_roadmaps SET notes = notes - $3::text, updated_at = now() WHERE id = $1 AND "userId" = $2 AND deleted_at IS NULL`,
+			note ? [id, userId, key, JSON.stringify(note)] : [id, userId, key],
+		);
+		return { key, note };
 	}
 
 	private async touchCourse(userId: string, courseId: string) {

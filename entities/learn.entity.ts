@@ -104,6 +104,8 @@ export class LearnLecture extends CoreEntity {
 
 /** Largest roadmap JSON accepted (characters). */
 export const LEARN_ROADMAP_MAX_JSON = 1_000_000;
+/** Longest note on one roadmap topic. */
+export const LEARN_ROADMAP_MAX_NOTE = 10_000;
 
 /**
  * A learning roadmap imported from JSON (levels → courses → topics, plus schedule, timeline,
@@ -124,6 +126,14 @@ export class LearnRoadmap extends CoreEntity {
 
 	@Column({ type: 'jsonb', default: () => "'{}'::jsonb" })
 	progress!: Record<string, string>;
+
+	/** Topics the learner chose to leave out: topic key → when. They do not count in the progress. */
+	@Column({ type: 'jsonb', default: () => "'{}'::jsonb" })
+	skipped!: Record<string, string>;
+
+	/** The learner's own notes: topic key → { text, at }. */
+	@Column({ type: 'jsonb', default: () => "'{}'::jsonb" })
+	notes!: Record<string, { text: string; at: string }>;
 
 	@Column({ type: 'int', default: 0 })
 	orderIndex!: number;

@@ -158,3 +158,41 @@ describe('LearnLibraryService', () => {
 		expect(out).toMatchObject({ id: 'c1', color: 'blue', lectures: 10, done: 4, revision: 2, lastStudiedAt: null });
 	});
 });
+
+describe('roadmap topics, skips and notes', () => {
+	const data = { levels: [{ courses: [{ id: 'c1', topics: ['OSI', 'DNS'] }] }] };
+	const setup = (row: Record<string, unknown> = {}) => {
+		const query = jest.fn().mockResolvedValue([[{ progress: {}, skipped: {} }], 1]);
+		const roadmaps = { findOne: jest.fn().mockResolvedValue({ id: 'r1', userId: 'u1', data, progress: {}, skipped: {}, notes: {}, ...row }), update: jest.fn().mockResolvedValue(undefined) };
+		const service = new LearnLibraryService({} as any, {} as any, roadmaps as any, { query } as any, {} as any);
+		return { service, query, roadmaps };
+	};
+
+	it('ignores topics the roadmap does not have', async () => {
+		const { service, query } = setup();
+		await service.setRoadmapSkipped('u1', 'r1', ['c1::Nope'], true);
+		expect(query).not.toHaveBeenCalled();
+		await service.setRoadmapSkipped('u1', 'r1', ['c1::OSI', 'c1::Nope', 'c1::OSI'], true);
+		expect(query.mock.calls[0][1].slice(0, 2)).toEqual(['r1', 'u1']);
+		expect(query.mock.calls[0][1][3]).toEqual(['c1::OSI']);
+		await expect(service.setRoadmapNote('u1', 'r1', 'c1::Nope', 'x')).rejects.toThrow('not in the roadmap');
+	});
+
+	it('saves a trimmed note and removes an empty one', async () => {
+		const { service, query } = setup();
+		const saved = await service.setRoadmapNote('u1', 'r1', 'c1::OSI', '  seven layers ');
+		expect(saved.note?.text).toBe('seven layers');
+		expect(query.mock.calls[0][1][2]).toBe('c1::OSI');
+		expect((await service.setRoadmapNote('u1', 'r1', 'c1::OSI', '   ')).note).toBeNull();
+		expect(query.mock.calls[1][0]).toContain('notes - $3::text');
+	});
+
+	it('replacing the roadmap keeps what belongs to topics that still exist', async () => {
+		const { service, roadmaps } = setup({ progress: { 'c1::OSI': 't', 'c1::DNS': 't' }, skipped: { 'c1::DNS': 't' }, notes: { 'c1::OSI': { text: 'a', at: 't' }, 'c1::DNS': { text: 'b', at: 't' } } });
+		await service.updateRoadmap('u1', 'r1', JSON.stringify({ roadmap: { title: 'R', levels: [{ title: 'L', courses: [{ id: 'c1', title: 'C', topics: ['OSI'] }] }] } }));
+		const patch = (roadmaps.update.mock.calls as any)[0][1];
+		expect(patch.progress).toEqual({ 'c1::OSI': 't' });
+		expect(patch.skipped).toEqual({});
+		expect(Object.keys(patch.notes)).toEqual(['c1::OSI']);
+	});
+});

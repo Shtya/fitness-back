@@ -55,4 +55,7 @@ export const LEARN_SCHEMA_STATEMENTS = [
 	// English courses: the course kind, and each lecture's day (video, transcript, words, questions, speaking).
 	`ALTER TABLE learn_courses ADD COLUMN IF NOT EXISTS kind varchar(16) NOT NULL DEFAULT 'general'`,
 	`ALTER TABLE learn_lectures ADD COLUMN IF NOT EXISTS english jsonb NOT NULL DEFAULT '{}'::jsonb`,
+	// Roadmaps: topics left out, and the learner's note on each topic.
+	`ALTER TABLE learn_roadmaps ADD COLUMN IF NOT EXISTS skipped jsonb NOT NULL DEFAULT '{}'::jsonb`,
+	`ALTER TABLE learn_roadmaps ADD COLUMN IF NOT EXISTS notes jsonb NOT NULL DEFAULT '{}'::jsonb`,
 ];

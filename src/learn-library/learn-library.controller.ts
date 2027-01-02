@@ -1,6 +1,6 @@
 import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guard/jwt-auth.guard';
-import { CreateCourseDto, CreateLectureDto, EnglishAiDto, LearnQuery, LearnSearchQuery, ReorderDto, RoadmapJsonDto, RoadmapTopicsDto, UpdateCourseDto, UpdateLectureDto } from './learn-library.dto';
+import { CreateCourseDto, CreateLectureDto, EnglishAiDto, LearnQuery, LearnSearchQuery, ReorderDto, RoadmapJsonDto, RoadmapNoteDto, RoadmapSkipDto, RoadmapTopicsDto, UpdateCourseDto, UpdateLectureDto } from './learn-library.dto';
 import { LearnLibraryService } from './learn-library.service';
 
 /** The WhatsApp page's "Learn" tab: a personal library of courses and lectures. */
@@ -124,5 +124,15 @@ export class LearnLibraryController {
 	@Patch('roadmaps/:id/topics')
 	setRoadmapTopics(@Req() req: any, @Param('id', ParseUUIDPipe) id: string, @Body() body: RoadmapTopicsDto) {
 		return this.service.setRoadmapTopics(this.userId(req), id, body.keys, body.done);
+	}
+
+	@Patch('roadmaps/:id/skipped')
+	setRoadmapSkipped(@Req() req: any, @Param('id', ParseUUIDPipe) id: string, @Body() body: RoadmapSkipDto) {
+		return this.service.setRoadmapSkipped(this.userId(req), id, body.keys, body.skipped);
+	}
+
+	@Patch('roadmaps/:id/note')
+	setRoadmapNote(@Req() req: any, @Param('id', ParseUUIDPipe) id: string, @Body() body: RoadmapNoteDto) {
+		return this.service.setRoadmapNote(this.userId(req), id, body.key, body.text);
 	}
 }

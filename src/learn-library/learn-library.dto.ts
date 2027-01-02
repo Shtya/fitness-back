@@ -11,6 +11,7 @@ import {
 	LEARN_MAX_SECTION,
 	LEARN_MAX_TITLE,
 	LEARN_ROADMAP_MAX_JSON,
+	LEARN_ROADMAP_MAX_NOTE,
 } from 'entities/learn.entity';
 
 /** The frontend's axios adds ?lang= to every request. */
@@ -217,4 +218,27 @@ export class RoadmapTopicsDto {
 
 	@IsBoolean()
 	done!: boolean;
+}
+
+export class RoadmapSkipDto {
+	@IsArray()
+	@ArrayMaxSize(1000)
+	@IsString({ each: true })
+	@MaxLength(400, { each: true })
+	keys!: string[];
+
+	@IsBoolean()
+	skipped!: boolean;
+}
+
+export class RoadmapNoteDto {
+	@IsString()
+	@MinLength(1)
+	@MaxLength(400)
+	key!: string;
+
+	/** Empty text removes the note. */
+	@IsString()
+	@MaxLength(LEARN_ROADMAP_MAX_NOTE)
+	text!: string;
 }
